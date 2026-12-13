@@ -29,6 +29,10 @@ auth_app = typer.Typer(no_args_is_help=True, help="Authentication helpers (local
 app.add_typer(auth_app, name="auth")
 garmin_app = typer.Typer(no_args_is_help=True, help="Garmin connection management")
 app.add_typer(garmin_app, name="garmin")
+db_app = typer.Typer(no_args_is_help=True, help="One-off database operations")
+app.add_typer(db_app, name="db")
+users_app = typer.Typer(no_args_is_help=True, help="User account maintenance")
+app.add_typer(users_app, name="users")
 
 OK = "PASS"
 BAD = "FAIL"
@@ -1118,6 +1122,97 @@ def garmin_logout(
             return await _logout()
         finally:
             await dispose_engine()
+
+    raise typer.Exit(asyncio.run(_run()))
+
+
+@db_app.command("adopt-schema")
+def db_adopt_schema(
+    source: str = typer.Option("public", "--from", help="Schema the tables are in now"),
+) -> None:
+    """Move Vitals' tables out of `public` into VITALS_DB_SCHEMA (default `vitals`).
+
+    Run once against the shared Doppelgänger Postgres after restoring Vitals' old
+    database into it, then `alembic upgrade head`. Safe to re-run.
+    """
+    from vitals.db.maintenance import adopt_schema
+    from vitals.db.session import get_engine
+
+    settings = get_settings()
+
+    async def _run() -> int:
+        try:
+            async with get_engine().begin() as conn:
+                result = await adopt_schema(conn, settings.db_schema, source=source)
+        except RuntimeError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            return 1
+        finally:
+            await dispose_engine()
+        target = settings.db_schema
+        for table in result.moved:
+            typer.echo(f"moved    {source}.{table} -> {target}.{table}")
+        for table in result.already_there:
+            typer.echo(f"in place {target}.{table}")
+        for table in result.missing:
+            typer.echo(f"absent   {table} (created by `alembic upgrade head`)")
+        return 0
+
+    raise typer.Exit(asyncio.run(_run()))
+
+
+@users_app.command("rekey")
+def users_rekey(
+    to_id: str = typer.Option(..., "--to-id", help="The Supabase user id to own the data"),
+    email: str | None = typer.Option(None, "--email", "-e", help="Find the old account by email"),
+    from_id: str | None = typer.Option(None, "--from-id", help="Or give the old id directly"),
+) -> None:
+    """Move one person's data to their Supabase user id.
+
+    Needed once if this deployment used self-issued tokens before switching to
+    Supabase. Does nothing when the ids already match.
+    """
+    from vitals.db.maintenance import rekey_user
+    from vitals.db.session import get_engine
+
+    if (email is None) == (from_id is None):
+        typer.secho("Give exactly one of --email or --from-id.", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2)
+    try:
+        target = uuid.UUID(to_id)
+        source = uuid.UUID(from_id) if from_id else None
+    except ValueError as exc:
+        typer.secho(f"Not a UUID: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(2) from exc
+
+    async def _run() -> int:
+        try:
+            async with get_engine().begin() as conn:
+                old = source
+                if old is None:
+                    old = await conn.scalar(
+                        text("select id from app_user where lower(email) = lower(:email)"),
+                        {"email": email},
+                    )
+                    if old is None:
+                        typer.secho(
+                            f"No account with email {email}.", fg=typer.colors.RED, err=True
+                        )
+                        return 1
+                result = await rekey_user(conn, from_id=old, to_id=target)
+        except (LookupError, RuntimeError) as exc:
+            typer.secho(str(exc), fg=typer.colors.RED, err=True)
+            return 1
+        finally:
+            await dispose_engine()
+        if result.from_id == result.to_id:
+            typer.echo(f"Already keyed to {target}; nothing to do.")
+            return 0
+        for table, count in result.rows.items():
+            if count:
+                typer.echo(f"{table:24} {count:>8}")
+        typer.echo(f"Moved {result.total} row(s) from {result.from_id} to {result.to_id}.")
+        return 0
 
     raise typer.Exit(asyncio.run(_run()))
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from functools import lru_cache
+from typing import Any
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -22,19 +23,35 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from vitals.config import get_settings
+from vitals.config import Settings, get_settings
+
+
+def connect_args(settings: Settings) -> dict[str, Any]:
+    """Per-connection settings: resolve tables in this service's schema first.
+
+    Models name their tables unqualified, so the search_path is what puts them in
+    `vitals` rather than `public`. Only asyncpg understands server_settings; the
+    SQLite engines tests build need nothing.
+    """
+    if not settings.database_url.startswith("postgresql+asyncpg"):
+        return {}
+    return {"server_settings": {"search_path": settings.db_search_path}}
 
 
 @lru_cache
 def get_engine() -> AsyncEngine:
     settings = get_settings()
+    args = connect_args(settings)
     if not settings.keeps_connections_warm:
         # NullPool takes no pool_size/max_overflow, and pre-ping is pointless on a
         # connection that was opened for this statement.
-        return create_async_engine(settings.database_url, echo=settings.db_echo, poolclass=NullPool)
+        return create_async_engine(
+            settings.database_url, echo=settings.db_echo, poolclass=NullPool, connect_args=args
+        )
     return create_async_engine(
         settings.database_url,
         echo=settings.db_echo,
+        connect_args=args,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_pre_ping=True,

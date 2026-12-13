@@ -11,6 +11,7 @@ Nothing here is tied to a particular hosting provider. The database is whatever
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -84,6 +85,11 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://vitals:vitals@localhost:5432/vitals",
         validation_alias="DATABASE_URL",
     )
+    # The Postgres schema Vitals' tables live in. Doppelgänger shares one Railway
+    # Postgres between this service (`vitals`) and the web app (`app`), so neither
+    # owns `public`; extensions stay there. Every connection resolves unqualified
+    # table names in this schema first, and Alembic keeps its version table in it.
+    db_schema: str = Field(default="vitals", validation_alias="VITALS_DB_SCHEMA")
     db_pool_size: int = 5
     db_max_overflow: int = 5
     db_echo: bool = False
@@ -186,6 +192,19 @@ class Settings(BaseSettings):
     @classmethod
     def _normalize_db_url(cls, v: str) -> str:
         return normalize_database_url(v)
+
+    @field_validator("db_schema")
+    @classmethod
+    def _check_schema(cls, v: str) -> str:
+        # Interpolated into DDL and search_path, so only a plain identifier is allowed.
+        if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", v):
+            raise ValueError("VITALS_DB_SCHEMA must be a lower-case SQL identifier")
+        return v
+
+    @property
+    def db_search_path(self) -> str:
+        """This service's schema, then `public` for the extensions installed there."""
+        return f"{self.db_schema},public"
 
     @field_validator("allowed_emails", mode="before")
     @classmethod

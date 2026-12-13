@@ -115,13 +115,18 @@ async def pg_engine():
     testing them against SQLite would be testing something else entirely. CI provides
     Postgres, and `docker compose up db` provides it locally.
     """
+    from vitals.config import get_settings
     from vitals.db.models import Base
+    from vitals.db.session import connect_args
 
     url = _test_database_url()
+    settings = get_settings()
     try:
         await _ensure_database(url)
-        engine = create_async_engine(url)
+        # Same search_path as the app: tables land in the `vitals` schema, as in production.
+        engine = create_async_engine(url, connect_args=connect_args(settings))
         async with engine.begin() as connection:
+            await connection.execute(text(f'create schema if not exists "{settings.db_schema}"'))
             await connection.run_sync(Base.metadata.create_all)
     except Exception as exc:  # noqa: BLE001 - a missing database is a skip, not a failure
         pytest.skip(f"postgres unavailable at {url.rsplit('@', 1)[-1]}: {type(exc).__name__}")

@@ -29,16 +29,21 @@ def _enable_if_available(name: str) -> None:
     over a feature phase 9 has not reached yet. Nothing before then reads a vector, so
     absence is surfaced by `/healthz` and `vitals doctor` instead of being fatal.
     Setting VITALS_REQUIRE_PGVECTOR turns it back into a hard failure once it matters.
+
+    Extensions always go in `public`: the database is shared with the Doppelgänger web
+    app, whose `app` schema uses the same pgvector types, and the search_path puts the
+    `vitals` schema first — an unqualified CREATE EXTENSION would land there.
     """
+    statement = f"CREATE EXTENSION IF NOT EXISTS {name} WITH SCHEMA public"
     if context.is_offline_mode():
         # No connection to interrogate; emit the statement and let the operator decide.
-        op.execute(f"CREATE EXTENSION IF NOT EXISTS {name}")
+        op.execute(statement)
         return
 
     query = sa.text("select 1 from pg_available_extensions where name = :name")
     available = op.get_bind().execute(query, {"name": name}).scalar()
     if available:
-        op.execute(f"CREATE EXTENSION IF NOT EXISTS {name}")
+        op.execute(statement)
 
 
 def upgrade() -> None:

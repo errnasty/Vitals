@@ -291,6 +291,39 @@ DATABASE_URL=<railway public URL> vitals doctor    # migrations at head, row cou
 Then point Railway's `DATABASE_URL` at `${{Postgres.DATABASE_URL}}` and redeploy. Keep
 the Supabase project until a `sync` run and a sign-in both work against Railway.
 
+## 6b. Moving into the shared Doppelgänger Postgres
+
+Doppelgänger runs one Railway Postgres (the pgvector template) for both the web app
+and Vitals. Vitals owns the `vitals` schema there, the web app owns `app`, and
+extensions live in `public`. Every connection puts `vitals` first on its search_path
+(`VITALS_DB_SCHEMA`, default `vitals`), and Alembic keeps its version table there too.
+
+With the shared database created and the `sync` cron paused:
+
+```bash
+cd backend
+OLD_DATABASE_URL=<current Vitals Postgres public URL> \
+DATABASE_URL=<shared Postgres public URL> \
+scripts/move_to_shared_db.sh
+```
+
+It backs up the old database, restores its tables into the shared one, moves them into
+`vitals` with `vitals db adopt-schema`, runs `alembic upgrade head` and compares row
+counts. The old database is never written to. Then point both Railway services'
+`DATABASE_URL` at the shared Postgres's private URL, redeploy, and keep the old
+database until a sync and a sign-in work.
+
+Then switch sign-in to Supabase (see [auth.md](auth.md#supabase)). If this deployment
+used self-issued tokens, your history is keyed to the id `vitals auth token` derived,
+not your Supabase id. Move it once:
+
+```bash
+vitals users rekey --email you@example.com --to-id <your Supabase user id>
+```
+
+It does nothing if the ids already match, and refuses to merge into an id that
+already owns data.
+
 ## 7. The fallback worth knowing now
 
 The `sync` service is deliberately location-independent: it needs only `DATABASE_URL`

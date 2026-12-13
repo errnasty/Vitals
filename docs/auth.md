@@ -41,6 +41,26 @@ are not you.
 > the external and HS256 paths respectively, so an existing `.env` keeps working.
 > `vitals doctor` names them and points at the rename.
 
+## Supabase
+
+Doppelgänger signs its users in with Supabase, and Vitals accepts the same tokens, so
+the web app can call this API with the signed-in user's access token. Set:
+
+| Variable | Value |
+|---|---|
+| `VITALS_AUTH_ISSUER` | `https://<project-ref>.supabase.co/auth/v1` |
+| `VITALS_AUTH_JWKS_URL` | `https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json` |
+| `VITALS_ALLOWED_EMAILS` | the same list as the web app's `ALLOWED_EMAILS` |
+
+and remove `VITALS_AUTH_JWT_SECRET`. A Supabase project still on the legacy shared
+secret (Project Settings → API → JWT Keys shows "Legacy JWT secret" as current) signs
+HS256 instead: keep the issuer, and set `VITALS_AUTH_JWT_SECRET` to that secret in
+place of the JWKS URL. `vitals doctor` shows which path is active and whether the JWKS
+endpoint answers.
+
+`sub` is then the Supabase user id. A deployment that minted its own tokens before
+needs `vitals users rekey` once; see [deployment.md](deployment.md).
+
 ## The gates
 
 1. **`VITALS_ALLOWED_EMAILS`** — checked on every request. With self-issued tokens this

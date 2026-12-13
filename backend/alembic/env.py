@@ -22,8 +22,14 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+settings = get_settings()
+config.set_main_option("sqlalchemy.url", settings.database_url)
 target_metadata = Base.metadata
+
+# Vitals shares its Postgres with the Doppelgänger web app, so everything it owns
+# lives in its own schema (VITALS_DB_SCHEMA, default `vitals`): the tables, via the
+# connection's search_path, and Alembic's version table, via version_table_schema.
+SCHEMA = settings.db_schema
 
 
 def run_migrations_offline() -> None:
@@ -32,6 +38,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        version_table_schema=SCHEMA,
         compare_type=True,
         compare_server_default=True,
     )
@@ -40,9 +47,16 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    # Before the version table is looked for: it lives in this schema. The
+    # search_path is set per transaction so it also applies when Alembic opens
+    # the migration transaction below on this same connection.
+    connection.exec_driver_sql(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"')
+    connection.exec_driver_sql(f"SET search_path TO {settings.db_search_path}")
+    connection.commit()
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        version_table_schema=SCHEMA,
         compare_type=True,
         compare_server_default=True,
     )

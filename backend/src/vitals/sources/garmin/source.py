@@ -81,7 +81,6 @@ SETS_RECHECK_DAYS = 3
 # Without this it never closes: only a success resets it, and nothing may try.
 BREAKER_RETRY = timedelta(hours=1)
 
-_BY_DAY = frozenset(coverage.DAY_ENDPOINTS)
 
 ClientFactory = Callable[[str, RateGovernor], Awaitable[GarminClient]]
 
@@ -386,7 +385,7 @@ class GarminSource:
         self, call: PlannedCall, days: set[date], *, stored_by_day: bool
     ) -> None:
         """Remember which days of a finished call had nothing in them."""
-        if call.spec is None or call.window is None or call.endpoint not in _BY_DAY:
+        if call.spec is None or call.window is None or call.endpoint not in coverage.DAY_ENDPOINTS:
             return
         await coverage.mark(
             self._session,
@@ -396,7 +395,7 @@ class GarminSource:
         )
 
     async def _mark_failed(self, call: PlannedCall) -> None:
-        if call.spec is None or call.window is None or call.endpoint not in _BY_DAY:
+        if call.spec is None or call.window is None or call.endpoint not in coverage.DAY_ENDPOINTS:
             return
         start, end = call.window
         await coverage.mark(

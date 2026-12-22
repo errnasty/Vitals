@@ -53,6 +53,7 @@ export type Today = {
   headlines: HeadlineView[];
   trend: number[];
   brief: BriefView | null;
+  sync_warning: string | null;
   source_connected: boolean;
   empty_reason: string | null;
 };
@@ -105,6 +106,8 @@ export type BackfillView = {
 export type GarminStatus = {
   connected: boolean;
   state: string;
+  needs_login: boolean;
+  trouble: string | null;
   detail: string | null;
   awaiting_mfa: boolean;
   last_success_at: string | null;
@@ -135,6 +138,15 @@ export type FactorView = {
   advice: string | null;
 };
 
+export type ReadingView = { label: string; value: string };
+
+export type ReferenceView = {
+  label: string;
+  value: string;
+  date: string;
+  explanation: string;
+};
+
 export type PillarDetail = {
   name: string;
   label: string;
@@ -145,6 +157,8 @@ export type PillarDetail = {
   weight: string;
   summary: string;
   factors: FactorView[];
+  reference: ReferenceView | null;
+  readings: ReadingView[];
 };
 
 export type PillarResponse = { date: string; pillar: PillarDetail };
@@ -169,6 +183,112 @@ export type ScoreDetail = {
   method: { headline: string; steps: string[]; coverage_floor: string };
   pillars: PillarLink[];
   opportunities: FactorView[];
+};
+
+export type TagOption = {
+  name: string;
+  label: string;
+  hint: string;
+  icon: string;
+  magnitude: string | null;
+};
+
+export type TagValue = { name: string; magnitude: number | null };
+
+export type DayContext = {
+  date: string;
+  tags: TagValue[];
+  note: string | null;
+  vocabulary: TagOption[];
+};
+
+export type FindingView = {
+  tag: string;
+  tag_label: string;
+  metric: string;
+  /** The whole finding, numbers included, written in Python. Never assembled here. */
+  sentence: string;
+  when: string;
+  change: string;
+  direction: string;
+  sample: string;
+  confidence: string;
+};
+
+export type Insights = {
+  findings: FindingView[];
+  /** How many tests the run performed. Without it a finding cannot be read honestly. */
+  tested: number;
+  tagged_days: number;
+  window_start: string | null;
+  window_end: string | null;
+  empty_reason: string | null;
+};
+
+export type InterventionView = {
+  pillar: string;
+  pillar_label: string;
+  metric: string;
+  label: string;
+  /** "worth up to 6 points" — already rounded, already worded. */
+  worth: string;
+  worth_points: number;
+  lever: string;
+  /** The finding from your own days that promoted this line, word for word. */
+  evidence: string | null;
+};
+
+export type ZoneView = { label: string; lower: string; upper: string; band: string };
+
+export type TraitView = {
+  trait: string;
+  label: string;
+  value: string;
+  observations: number;
+  basis: string;
+};
+
+export type ProfileView = {
+  traits: TraitView[];
+  zones: ZoneView[];
+  missing: Record<string, string>;
+};
+
+export type ExperimentView = {
+  id: string;
+  tag: string;
+  tag_label: string;
+  metric: string;
+  hypothesis: string;
+  status: string;
+  started_on: string | null;
+  ends_on: string | null;
+  days_left: number | null;
+  conclusion: string | null;
+  sample: string | null;
+};
+
+export type Coach = {
+  interventions: InterventionView[];
+  profile: ProfileView;
+  experiment: ExperimentView | null;
+  caveat: string;
+};
+
+export type AnswerView = {
+  text: string;
+  /** "model" or "python" — never hidden, because the two differ in how much they
+      can be trusted and a screen that conflates them is worse than either. */
+  source: string;
+  written_by_model: boolean;
+  day: string | null;
+  used: string[];
+  note: string | null;
+};
+
+export type AskSettings = {
+  share_notes_with_ai: boolean;
+  explanation: string;
 };
 
 /** Either the payload, or a sentence a person can act on. */
@@ -222,7 +342,7 @@ async function get<T>(path: string): Promise<Result<T>> {
  * the credentials, not that our own token expired, and the API's own sentence is the
  * one worth showing. Read it out of the body rather than substituting a generic line.
  */
-async function post<T>(path: string, body: unknown): Promise<Result<T>> {
+async function send<T>(method: string, path: string, body: unknown): Promise<Result<T>> {
   if (!API_TOKEN) {
     return {
       ok: false,
@@ -232,7 +352,7 @@ async function post<T>(path: string, body: unknown): Promise<Result<T>> {
 
   try {
     const response = await fetch(`${API_URL}${path}`, {
-      method: "POST",
+      method,
       headers: {
         Authorization: `Bearer ${API_TOKEN}`,
         "Content-Type": "application/json",
@@ -260,17 +380,37 @@ async function post<T>(path: string, body: unknown): Promise<Result<T>> {
   }
 }
 
+const put = <T,>(path: string, body: unknown) => send<T>("PUT", path, body);
+
 export const fetchToday = () => get<Today>("/today");
+export const fetchContext = (day?: string) =>
+  get<DayContext>(`/context${day ? `?day=${day}` : ""}`);
 export const fetchScoreDetail = (day?: string) =>
   get<ScoreDetail>(`/score/detail${day ? `?day=${day}` : ""}`);
 export const fetchPillar = (name: string, day?: string) =>
   get<PillarResponse>(`/score/pillar/${name}${day ? `?day=${day}` : ""}`);
+const post = <T,>(path: string, body: unknown) => send<T>("POST", path, body);
+
 export const fetchGarminStatus = () => get<GarminStatus>("/garmin/status");
 export const postGarminConnect = (email: string, password: string) =>
   post<ConnectResult>("/garmin/connect", { email, password });
 export const postGarminMfa = (code: string) =>
   post<ConnectResult>("/garmin/connect/mfa", { code });
 export const postGarminDisconnect = () => post<GarminStatus>("/garmin/disconnect", {});
+export const postGarminSync = () =>
+  post<{ started: boolean; detail: string }>("/garmin/sync", {});
+export const putContextTags = (tags: TagValue[], day?: string) =>
+  put<DayContext>(`/context/tags${day ? `?day=${day}` : ""}`, { tags });
+export const putContextNote = (note: string | null, day?: string) =>
+  put<DayContext>(`/context/note${day ? `?day=${day}` : ""}`, { note });
 export const fetchExplain = (day?: string) =>
   get<Explain>(`/score/explain${day ? `?day=${day}` : ""}`);
 export const fetchTrends = (days = 90) => get<Trends>(`/trends?days=${days}`);
+export const fetchInsights = () => get<Insights>("/insights");
+export const fetchCoach = () => get<Coach>("/coach");
+export const fetchAskSettings = () => get<AskSettings>("/ask/settings");
+export const putAskSettings = (share: boolean) =>
+  put<AskSettings>("/ask/settings", { share_notes_with_ai: share });
+export const postQuestion = (question: string) => post<AnswerView>("/ask", { question });
+export const startExperiment = (tag: string, metric: string, lag = 1) =>
+  post<ExperimentView>("/coach/experiment", { tag, metric, lag });

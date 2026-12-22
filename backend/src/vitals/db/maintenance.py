@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -133,22 +134,16 @@ async def rekey_user(conn: AsyncConnection, *, from_id: uuid.UUID, to_id: uuid.U
 
     # The email is unique, so it moves in two steps: off the old row, onto the new.
     await conn.execute(text("update app_user set email = null where id = :id"), {"id": from_id})
+    # Every column, read from the model rather than listed here: a setting added later
+    # (sharing notes with the AI, say) must not quietly fall back to its default.
+    account = {**old, "id": to_id, "updated_at": datetime.now(UTC)}
+    columns = [column.name for column in Base.metadata.tables["app_user"].columns]
     await conn.execute(
         text(
-            "insert into app_user (id, email, display_name, timezone, is_active,"
-            " created_at, updated_at, last_seen_at)"
-            " values (:id, :email, :display_name, :timezone, :is_active,"
-            " :created_at, now(), :last_seen_at)"
+            f"insert into app_user ({', '.join(columns)})"
+            f" values ({', '.join(f':{name}' for name in columns)})"
         ),
-        {
-            "id": to_id,
-            "email": old["email"],
-            "display_name": old["display_name"],
-            "timezone": old["timezone"],
-            "is_active": old["is_active"],
-            "created_at": old["created_at"],
-            "last_seen_at": old["last_seen_at"],
-        },
+        {name: account[name] for name in columns},
     )
     for table in tables:
         moved = await conn.execute(

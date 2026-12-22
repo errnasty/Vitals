@@ -85,7 +85,13 @@ async def test_adopt_schema_moves_tables_once(pg_engine):
 async def test_rekey_moves_history_and_identity(pg_session, pg_engine):
     old_id, new_id = uuid.uuid4(), uuid.uuid4()
     pg_session.add(
-        AppUser(id=old_id, email="me@example.com", display_name="Me", timezone="Asia/Singapore")
+        AppUser(
+            id=old_id,
+            email="me@example.com",
+            display_name="Me",
+            timezone="Asia/Singapore",
+            share_notes_with_ai=True,
+        )
     )
     await pg_session.commit()
     pg_session.add_all(
@@ -109,6 +115,8 @@ async def test_rekey_moves_history_and_identity(pg_session, pg_engine):
         "Me",
         "Asia/Singapore",
     )
+    # A setting, not just identity: every column travels with the account.
+    assert moved.share_notes_with_ai is True
     owned = await pg_session.scalar(
         text("select count(*) from sync_run where user_id = :id"), {"id": new_id}
     )

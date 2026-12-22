@@ -29,13 +29,13 @@ phase 3.
 | 1 | JWT auth: self-issued tokens, pluggable OIDC provider | **code complete** |
 | 2 | Garmin connector: local SSO login, encrypted DB token store, rate governor, backfill | **code complete** |
 | 3 | Normalizers → canonical silver model | **code complete** |
-| 3b | FIT download, storage and parsing | |
+| 3b | FIT download, storage and parsing | **code complete** |
 | 4 | Analytics engine (training load, recovery, sleep, body, longevity) | **code complete** |
 | 5 | Vitals Score: pillars, coverage, calibration, contributions waterfall | **code complete** |
 | 6 | Next.js dashboard: Today, Breakdown, Trends | **code complete** |
 | 7 | AI: digest, OpenRouter, grounding validator, quiet daily brief | **code complete** |
-| 8 | AI coach: response profile, ranked interventions, N-of-1 experiments | |
-| 9 | Agentic Q&A, pgvector similar-days, journal fusion | |
+| 8 | AI coach: response profile, ranked interventions, N-of-1 experiments | **code complete** |
+| 9 | Agentic Q&A, similar-days (no pgvector needed), journal fusion | **code complete** |
 | 10 | Apple Health push ingest | |
 | 11 | Meal logging by photo | |
 | 12 | Multi-user: per-user vault, RLS, rate budgets | |
@@ -89,6 +89,7 @@ frontend/
   app/            the product's screens — feature work only
   design/         the UI template: tokens, both themes, primitives, style guide
 docs/             deployment, local dev, auth, garmin, silver, analytics, score, ai,
+                  context,
                   dashboard, design-system
 docker-compose.yml  local dev only
 ```

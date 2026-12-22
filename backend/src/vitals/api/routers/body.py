@@ -222,11 +222,11 @@ class ActivityLogResponse(BaseModel):
     types: list[ActivityType]
 
 
-def _type_label(kind: str) -> str:
+def type_label(kind: str) -> str:
     return kind.replace("_", " ").capitalize()
 
 
-def _activity_view(row: Activity, timezone: str) -> ActivityView:
+def activity_view(row: Activity, timezone: str) -> ActivityView:
     assert row.started_at is not None  # every query here leaves out the undated
     kind = row.activity_type or "other"
     # Strength work barely moves the GPS, so its moving time reads near zero.
@@ -235,7 +235,7 @@ def _activity_view(row: Activity, timezone: str) -> ActivityView:
     return ActivityView(
         id=row.external_id,
         date=clock.day_of(row.started_at, timezone),
-        name=row.name or _type_label(kind),
+        name=row.name or type_label(kind),
         type=kind,
         started_at=row.started_at.isoformat(),
         seconds=min(round(seconds), WHOLE_DAY_S),
@@ -258,7 +258,7 @@ async def activities_between(
         )
         .order_by(Activity.started_at.desc())
     )
-    views = [_activity_view(row, user.timezone) for row in rows]
+    views = [activity_view(row, user.timezone) for row in rows]
     return ActivitiesResponse(start=start, end=end, activities=views)
 
 
@@ -309,9 +309,9 @@ async def activity_log(
         await session.scalars(statement.order_by(Activity.started_at.desc()).limit(limit + 1))
     )
     return ActivityLogResponse(
-        activities=[_activity_view(row, user.timezone) for row in rows[:limit]],
+        activities=[activity_view(row, user.timezone) for row in rows[:limit]],
         more=len(rows) > limit,
-        types=[ActivityType(type=t, label=_type_label(t), count=n) for t, n in counts],
+        types=[ActivityType(type=t, label=type_label(t), count=n) for t, n in counts],
     )
 
 

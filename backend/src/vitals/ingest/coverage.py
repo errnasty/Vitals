@@ -33,6 +33,7 @@ from vitals.sources.garmin.endpoints import (
     ACTIVITY_DETAIL,
     DAILY_ENDPOINTS,
     RANGE_ENDPOINTS,
+    ActivityDetail,
     Kind,
 )
 
@@ -239,6 +240,29 @@ async def answered_entities(
         )
     )
     return {key for key in (*held.scalars(), *marked.scalars()) if key is not None}
+
+
+async def missing_details(
+    session: AsyncSession, *, user_id: uuid.UUID, activity_id: str, kind: str | None
+) -> list[ActivityDetail]:
+    """What Garmin has not been asked about this one activity yet."""
+    held = await session.scalars(
+        select(RawPayload.endpoint).where(
+            RawPayload.user_id == user_id,
+            RawPayload.source == SOURCE,
+            RawPayload.entity_key == activity_id,
+        )
+    )
+    marked = await session.scalars(
+        select(FetchMark.endpoint).where(
+            FetchMark.user_id == user_id,
+            FetchMark.source == SOURCE,
+            FetchMark.entity_key == activity_id,
+            (FetchMark.outcome != MARK_ERROR) | (FetchMark.failures >= GIVE_UP_AFTER),
+        )
+    )
+    done = {*held, *marked}
+    return [d for d in ACTIVITY_DETAIL if d.applies_to(kind) and d.name not in done]
 
 
 async def mark(

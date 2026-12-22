@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 
 from vitals import __version__
 from vitals.api.routers import (
+    activity,
     ask,
     auth,
     body,
@@ -105,6 +106,7 @@ def create_app() -> FastAPI:
     app.include_router(coach.router)
     app.include_router(ask.router)
     app.include_router(body.router)
+    app.include_router(activity.router)
     app.include_router(gym.router)
     app.include_router(internal.router)
     return app

@@ -260,3 +260,24 @@ async def last_used(session: AsyncSession, *, user_id: uuid.UUID) -> dict[str, G
         .distinct(GymSet.exercise)
     )
     return {row.exercise: row for row in rows if row.exercise}
+
+
+async def earlier_sets(
+    session: AsyncSession, workout: GymWorkout
+) -> list[tuple[GymWorkout, GymSet]]:
+    """Every set of this workout's exercises from days before it, newest first."""
+    names = {row.exercise for row in workout.sets if row.exercise}
+    if not names:
+        return []
+    rows = await session.execute(
+        select(GymWorkout, GymSet)
+        .join(GymSet, GymSet.workout_id == GymWorkout.id)
+        .where(
+            GymWorkout.user_id == workout.user_id,
+            GymWorkout.hidden.is_(False),
+            GymWorkout.performed_on < workout.performed_on,
+            GymSet.exercise.in_(names),
+        )
+        .order_by(GymWorkout.performed_on.desc(), GymWorkout.id, GymSet.position)
+    )
+    return [(row[0], row[1]) for row in rows.all()]

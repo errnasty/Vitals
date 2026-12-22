@@ -13,10 +13,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.support import EMAIL, SECRET, USER_ID, hs256
+from tests.test_trace import details, splits
 from vitals.analytics import canonical as gold
 from vitals.db.models import (
     GARMIN_TOKENS,
     Activity,
+    ActivityZone,
     AppUser,
     Credential,
     DerivedDaily,
@@ -24,6 +26,8 @@ from vitals.db.models import (
     GymSet,
     GymWorkout,
     MetricDaily,
+    PersonalRecord,
+    RawPayload,
     SourceConnection,
     UserGoal,
 )
@@ -459,6 +463,206 @@ async def test_strength_time_is_the_session_not_the_gps(
     assert lift["seconds"] == 2700
 
 
+# ── one activity in full ────────────────────────────────────────────────────────
+
+
+def _run(key: str, *, days_ago: int, pace_s: float = 300, km: float = 8, hr: int = 148) -> Activity:
+    return Activity(
+        user_id=USER_ID,
+        source="garmin",
+        external_id=key,
+        name="Morning run",
+        activity_type="running",
+        started_at=datetime.combine(TODAY - timedelta(days=days_ago), time(0, 5), UTC),
+        duration_s=pace_s * km + 120,
+        moving_duration_s=pace_s * km,
+        distance_m=km * 1000,
+        elevation_gain_m=42,
+        avg_hr=hr,
+        max_hr=171,
+        calories=612,
+        aerobic_training_effect=3.4,
+    )
+
+
+def _page(endpoint: str, payload: Any, key: str) -> RawPayload:
+    return RawPayload(
+        user_id=USER_ID,
+        source="garmin",
+        endpoint=endpoint,
+        entity_key=key,
+        payload=payload,
+        payload_hash=endpoint,
+    )
+
+
+async def test_one_run_opens_with_laps_traces_zones_and_what_is_usual(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    pg_session.add(_run("r", days_ago=0))
+    pg_session.add_all(
+        _run(f"p{n}", days_ago=n * 2, pace_s=pace) for n, pace in ((1, 320), (2, 310), (3, 330))
+    )
+    pg_session.add_all(
+        ActivityZone(
+            user_id=USER_ID,
+            source="garmin",
+            activity_external_id="r",
+            zone=zone,
+            seconds=seconds,
+            low_bpm=low,
+        )
+        for zone, seconds, low in ((3, 1800, 142), (4, 600, 160))
+    )
+    pg_session.add(
+        PersonalRecord(
+            user_id=USER_ID,
+            source="garmin",
+            external_id="pr",
+            type_id=3,
+            label="Fastest 5 km",
+            value=1471,
+            unit="s",
+            activity_external_id="r",
+        )
+    )
+    pg_session.add_all(
+        [
+            _page("activity", {"summaryDTO": {"averageRunCadence": 171.6}}, "r"),
+            _page("activity_splits", splits((1000, 310), (1000, 290), (400, 100)), "r"),
+            _page("activity_details", details(minutes=40), "r"),
+        ]
+    )
+    await pg_session.commit()
+
+    async with client() as http:
+        run = (await http.get("/activities/r", headers=ME)).json()
+        assert (await http.get("/activities/r", headers=OTHER)).status_code == 404
+        assert (await http.get("/activities/nope", headers=ME)).status_code == 404
+
+    figures = {f["label"]: (f["value"], f["usual"]) for f in run["figures"]}
+    assert figures["Distance"] == ("8.00 km", "8.00 km")
+    assert figures["Pace"] == ("5:00 /km", "5:20 /km")
+    assert figures["Cadence"] == ("172 steps/min", None)
+    assert figures["Aerobic effect"] == ("3.4, improving", None)
+    assert figures["Time with stops"] == ("42:00", None)
+    assert run["usual_of"] == 3
+    # The 400 m stub was run fastest, and is not anybody's best kilometre.
+    assert [(lap["speed"], lap["fastest"]) for lap in run["laps"]] == [
+        ("5:10 /km", False),
+        ("4:50 /km", True),
+        ("4:10 /km", False),
+    ]
+    assert [(z["name"], z["range"], z["percent"]) for z in run["zones"]] == [
+        ("Aerobic", "142–159 bpm", 75),
+        ("Threshold", "160 bpm and up", 25),
+    ]
+    assert run["records"] == [{"label": "Fastest 5 km", "value": "24:31", "usual": None}]
+    assert [t["metric"] for t in run["traces"]] == ["heart_rate", "pace", "elevation"]
+    assert run["traces"][0]["points"][-1]["where"].endswith(" km")
+    assert run["route"].startswith("M")
+    # Garmin was never connected here, so there is nobody to ask for the rest.
+    assert run["pending"] is False
+
+
+async def test_a_bare_summary_still_opens_and_says_more_is_coming(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    pg_session.add(_run("old", days_ago=900))
+    await _connect(pg_session)
+    async with client() as http:
+        run = (await http.get("/activities/old", headers=ME)).json()
+    assert run["pending"] is True and run["usual_of"] == 0
+    assert run["laps"] == run["zones"] == run["traces"] == run["records"] == []
+    assert run["route"] is None and run["workout_id"] is None
+
+
+async def test_opening_an_old_activity_asks_garmin_once(
+    client: ClientFactory,
+    user: AppUser,
+    pg_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[str] = []
+
+    class Fake:
+        async def activity(self, activity_id: str, day: Any, kind: str | None) -> SyncOutcome:
+            asked.append(activity_id)
+            pages = {
+                "activity": {"activityId": 5},
+                "activity_details": details(minutes=5),
+                "activity_splits": splits((1000, 300), (1000, 300)),
+                "activity_hr_zones": [{"zoneNumber": 2, "secsInZone": 60, "zoneLowBoundary": 120}],
+            }
+            for name, payload in pages.items():
+                page = _page(name, payload, activity_id)
+                page.calendar_date = day
+                pg_session.add(page)
+            await pg_session.commit()
+            return SyncOutcome(status=SUCCESS, stored=4)
+
+    monkeypatch.setattr("vitals.ingest.pipeline.build_garmin_source", lambda *a, **k: Fake())
+    pg_session.add(_run("5", days_ago=400))
+    await pg_session.commit()
+    async with client() as http:
+        path = "/activities/5/fetch"
+        assert (await http.post(path, headers=ME)).json()["state"] == "not_connected"
+        await _connect(pg_session)
+        assert (await http.post(path, headers=OTHER)).status_code == 404
+        assert (await http.post(path, headers=ME)).json()["state"] == "fetched"
+        assert (await http.post(path, headers=ME)).json()["state"] == "nothing"
+        run = (await http.get("/activities/5", headers=ME)).json()
+    assert asked == ["5"]
+    assert run["pending"] is False and len(run["laps"]) == 2 and run["zones"][0]["name"] == "Easy"
+    assert run["name"] == "Morning run"
+
+
+async def test_a_gym_session_is_measured_against_the_last_one(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    def sets(*pairs: tuple[float | None, int]) -> list[dict[str, Any]]:
+        return [{**_bench(reps=reps), "weight_kg": weight} for weight, reps in pairs]
+
+    plank = {"category": "PLANK", "exercise": "PLANK", "duration_s": 60}
+    async with client() as http:
+
+        async def log(ago: int, rows: list[dict[str, Any]]) -> str:
+            day = (TODAY - timedelta(days=ago)).isoformat()
+            made = await http.post("/gym/workouts", headers=ME, json={"date": day, "sets": rows})
+            return str(made.json()["id"])
+
+        await log(9, sets((70, 5)))
+        before = await log(5, [*sets((60, 5), (60, 5)), plank])
+        now = await log(1, [*sets((62.5, 5), (62.5, 4)), {**plank, "duration_s": 75}])
+        first = (await http.get(f"/gym/workouts/{before}", headers=ME)).json()["exercises"]
+        bench, hold = (await http.get(f"/gym/workouts/{now}", headers=ME)).json()["exercises"]
+
+    assert (bench["best"], bench["one_rep_max_kg"], bench["volume_kg"]) == (
+        "62.5 kg × 5",
+        72.9,
+        562,
+    )
+    assert bench["last"]["workout_id"] == before and bench["last"]["best"] == "60 kg × 5"
+    assert (bench["change"], bench["improved"], bench["record"]) == ("+2.5 kg", True, False)
+    assert (hold["best"], hold["change"], hold["record"]) == ("75 sec", "+15 sec", True)
+    # A first plank beats nothing, and lifting less than before is not an improvement.
+    assert first[1]["last"] is None and not first[1]["record"]
+    assert (first[0]["change"], first[0]["improved"]) == ("−10 kg", False)
+
+
+async def test_a_recorded_session_and_its_activity_point_at_each_other(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    await _session_on_watch(pg_session, at=datetime.combine(TODAY, time(0, 5), UTC))
+    await import_garmin(pg_session, user_id=USER_ID)
+    async with client() as http:
+        lift = (await http.get("/activities/900", headers=ME)).json()
+        workout = (await http.get(f"/gym/workouts/{lift['workout_id']}", headers=ME)).json()
+    assert workout["activity_id"] == "900"
+    # A gym session covers no ground worth reporting.
+    assert [f["label"] for f in lift["figures"]] == ["Time"] and lift["laps"] == []
+
+
 # ── on demand ───────────────────────────────────────────────────────────────────
 
 
@@ -525,7 +729,8 @@ async def test_nobody_reads_or_changes_someone_elses_body(
         assert await _log(http, OTHER) == []
         path = f"/gym/workouts/{mine[0]['id']}"
         body = {"date": TODAY.isoformat(), "sets": [_bench(1)]}
-        assert (await http.get(path, headers=ME)).json() == mine[0]
+        opened = (await http.get(path, headers=ME)).json()
+        assert {key: opened[key] for key in mine[0]} == mine[0]
         assert (await http.get(path, headers=OTHER)).status_code == 404
         assert (await http.put(path, headers=OTHER, json=body)).status_code == 404
         assert (await http.delete(path, headers=OTHER)).status_code == 404
@@ -546,6 +751,8 @@ async def test_nobody_reads_or_changes_someone_elses_body(
         ("GET", "/stats"),
         ("GET", "/stats/strength"),
         ("GET", "/activities"),
+        ("GET", "/activities/1"),
+        ("POST", "/activities/1/fetch"),
         ("GET", "/body/settings"),
         ("PUT", "/body/settings"),
         ("GET", "/gym/workouts"),

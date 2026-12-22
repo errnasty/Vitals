@@ -175,6 +175,26 @@ class GarminSource:
         )
         return await self._run([call], kind="today", sets_only=True)
 
+    async def activity(self, activity_id: str, day: date, kind: str | None) -> SyncOutcome:
+        """The rest of one activity, for someone who has just opened it.
+
+        History's detail arrives a slice per run, so an old activity may be a summary
+        and nothing else. Whatever was asked about before is not asked again.
+        """
+        missing = await coverage.missing_details(
+            self._session, user_id=self._user_id, activity_id=activity_id, kind=kind
+        )
+        if not missing:
+            return SyncOutcome(status=SUCCESS)
+
+        async def fill(client: GarminClient, run_id: uuid.UUID, p: _Progress) -> None:
+            for detail in missing:
+                await self._fetch_detail(
+                    client, detail, activity_id, day, run_id=run_id, progress=p
+                )
+
+        return await self._run([], kind="activity", after=fill)
+
     async def coverage(self, *, since: date | None = None) -> coverage.Coverage:
         """What exists, up to yesterday: today is always unfinished."""
         until = self._today() - timedelta(days=1)

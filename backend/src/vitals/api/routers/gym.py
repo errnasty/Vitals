@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -26,6 +27,7 @@ from vitals.gym import log as gym
 from vitals.logging import get_logger
 from vitals.sources.garmin import SOURCE
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
+from vitals.stats.compute import MAX_REPS, one_rep_max
 
 log = get_logger(__name__)
 router = APIRouter(tags=["gym"])
@@ -55,6 +57,36 @@ class WorkoutView(BaseModel):
     reviewed: bool
     sets: list[SetView]
     volume_kg: int
+
+
+class LastTime(BaseModel):
+    workout_id: uuid.UUID
+    date: date
+    best: str
+
+
+class ExerciseReport(BaseModel):
+    """One exercise in one workout, beside the last time it was done."""
+
+    label: str
+    sets: list[SetView]
+    volume_kg: int
+    # The set that says most: the heaviest for its reps, or the longest.
+    best: str | None
+    # What that set suggests could be lifted once.
+    one_rep_max_kg: float | None
+    last: LastTime | None
+    # The best set against last time's: "+2.5 kg", "+2 reps". None when it is the same.
+    change: str | None
+    improved: bool
+    # Better than every earlier workout, of which there is at least one.
+    record: bool
+
+
+class WorkoutDetail(WorkoutView):
+    # The watch's recording of this session.
+    activity_id: str | None
+    exercises: list[ExerciseReport]
 
 
 class WorkoutsResponse(BaseModel):
@@ -92,12 +124,16 @@ class WorkoutInput(BaseModel):
         return self
 
 
-def _view(workout: GymWorkout) -> WorkoutView:
+def _volume(sets: Iterable[GymSet]) -> int:
     volume = 0.0
-    for row in workout.sets:
+    for row in sets:
         exercise = catalogue.find(row.category, row.exercise)
         hands = 2 if exercise is not None and exercise.pair else 1
         volume += (row.weight_kg or 0) * (row.reps or 0) * hands
+    return round(volume)
+
+
+def _view(workout: GymWorkout) -> WorkoutView:
     return WorkoutView(
         id=workout.id,
         date=workout.performed_on,
@@ -107,7 +143,7 @@ def _view(workout: GymWorkout) -> WorkoutView:
         from_garmin=workout.activity_external_id is not None,
         reviewed=workout.reviewed,
         sets=[_set_view(row) for row in workout.sets],
-        volume_kg=round(volume),
+        volume_kg=_volume(workout.sets),
     )
 
 
@@ -121,6 +157,87 @@ def _set_view(row: GymSet) -> SetView:
         duration_s=row.duration_s,
         source=row.source,
     )
+
+
+# ── one workout, exercise by exercise ───────────────────────────────────────────
+
+
+def _kg(value: float) -> str:
+    return f"{value:g} kg"
+
+
+def _worth(row: GymSet) -> tuple[int, float]:
+    """How good a set is, comparable within one exercise.
+
+    Weight for reps beats reps alone, which beats time: a set of pull-ups with a belt
+    is a better one than the same set without.
+    """
+    if row.weight_kg and row.reps:
+        return 3, one_rep_max(row.weight_kg, min(row.reps, MAX_REPS))
+    if row.reps:
+        return 2, float(row.reps)
+    return (1, row.duration_s) if row.duration_s else (0, 0.0)
+
+
+def _best(sets: Iterable[GymSet]) -> GymSet | None:
+    best = max(sets, key=_worth, default=None)
+    return best if best is not None and _worth(best)[0] else None
+
+
+def _said(row: GymSet) -> str:
+    if row.reps:
+        return f"{_kg(row.weight_kg)} × {row.reps}" if row.weight_kg else f"{row.reps} reps"
+    held = f"{round(row.duration_s or 0)} sec"
+    return f"{_kg(row.weight_kg)}, {held}" if row.weight_kg else held
+
+
+def _change(now: GymSet, then: GymSet) -> str | None:
+    """The plainest true difference between two best sets."""
+    weight = (now.weight_kg or 0) - (then.weight_kg or 0)
+    if weight:
+        return f"{'+' if weight > 0 else '−'}{_kg(abs(weight))}"
+    if now.reps and then.reps:
+        reps = now.reps - then.reps
+        unit = "rep" if abs(reps) == 1 else "reps"
+        return f"{'+' if reps > 0 else '−'}{abs(reps)} {unit}" if reps else None
+    held = round((now.duration_s or 0) - (then.duration_s or 0))
+    return f"{'+' if held > 0 else '−'}{abs(held)} sec" if held else None
+
+
+def _reports(
+    workout: GymWorkout, earlier: Sequence[tuple[GymWorkout, GymSet]]
+) -> list[ExerciseReport]:
+    done: dict[tuple[str | None, str | None], list[GymSet]] = {}
+    for row in workout.sets:
+        done.setdefault((row.category, row.exercise), []).append(row)
+
+    reports: list[ExerciseReport] = []
+    for (category, name), sets in done.items():
+        past = [(w, s) for w, s in earlier if name and s.exercise == name]
+        best = _best(sets)
+        lifted = best is not None and _worth(best)[0] == 3
+        last = _best(s for w, s in past if w.id == past[0][0].id) if past else None
+        ever = _best(s for _, s in past)
+        reports.append(
+            ExerciseReport(
+                label=catalogue.label_for(category, name),
+                sets=[_set_view(row) for row in sets],
+                volume_kg=_volume(sets),
+                best=_said(best) if best else None,
+                one_rep_max_kg=round(_worth(best)[1], 1)
+                if best and lifted and (best.reps or 0) > 1
+                else None,
+                last=LastTime(
+                    workout_id=past[0][0].id, date=past[0][0].performed_on, best=_said(last)
+                )
+                if last
+                else None,
+                change=_change(best, last) if best and last else None,
+                improved=bool(best and last and _worth(best) > _worth(last)),
+                record=bool(best and ever and _worth(best) > _worth(ever)),
+            )
+        )
+    return reports
 
 
 @router.get("/gym/workouts", response_model=WorkoutsResponse)
@@ -195,9 +312,16 @@ async def _mine(session: SessionDep, user_id: uuid.UUID, workout_id: uuid.UUID) 
     return workout
 
 
-@router.get("/gym/workouts/{workout_id}", response_model=WorkoutView)
-async def read_one(workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep) -> WorkoutView:
-    return _view(await _mine(session, user.id, workout_id))
+@router.get("/gym/workouts/{workout_id}", response_model=WorkoutDetail)
+async def read_one(
+    workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep
+) -> WorkoutDetail:
+    workout = await _mine(session, user.id, workout_id)
+    return WorkoutDetail(
+        **_view(workout).model_dump(),
+        activity_id=workout.activity_external_id,
+        exercises=_reports(workout, await gym.earlier_sets(session, workout)),
+    )
 
 
 @router.put("/gym/workouts/{workout_id}", response_model=WorkoutView)

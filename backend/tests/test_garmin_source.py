@@ -408,3 +408,28 @@ async def test_the_on_demand_pull_asks_for_very_little(
     methods = {name for name, _ in client.calls}
     assert methods <= {"get_activities_by_date", "get_activity_exercise_sets"}
     assert client.count("get_activities_by_date") == 1
+
+
+async def test_opening_one_activity_fetches_what_it_lacks_and_nothing_twice(
+    pg_session: AsyncSession, pg_user: AppUser
+) -> None:
+    client = FakeGarmin(errors={"get_activity_splits": GarminError("teapot")})
+    source = await _source(pg_session, pg_user, client)
+    day = date(2024, 5, 1)
+
+    first = await source.activity("77", day, "running")
+
+    assert first.stored == 3
+    # No exercise sets for a run, no recording to download, and no list to re-read.
+    assert {name for name, _ in client.calls} == {
+        "get_activity",
+        "get_activity_details",
+        "get_activity_splits",
+        "get_activity_hr_in_timezones",
+    }
+    assert all(args == ("77",) for _, args in client.calls)
+
+    client.calls.clear()
+    await source.activity("77", day, "running")
+    # Only the page that failed is worth another request.
+    assert [name for name, _ in client.calls] == ["get_activity_splits"]

@@ -89,6 +89,8 @@ class TraceView(BaseModel):
 
 class ActivityResponse(ActivityView):
     type_label: str
+    # When it began, on a clock where the person lives: "06:05".
+    time: str
     # The gym log's entry for this session, if it has one.
     workout_id: str | None
     figures: list[Figure]
@@ -373,6 +375,7 @@ async def read_one(
 ) -> ActivityResponse:
     """Everything held about one activity. Reads only; `/fetch` completes it."""
     row = await _mine(session, user, activity_id)
+    assert row.started_at is not None  # `_mine` leaves out the undated
     kind = row.activity_type or "other"
     pages = await _payloads(session, user, activity_id)
     before = list(
@@ -424,6 +427,7 @@ async def read_one(
     return ActivityResponse(
         **activity_view(row, user.timezone).model_dump(),
         type_label=type_label(kind),
+        time=f"{row.started_at.astimezone(clock.zone(user.timezone)):%H:%M}",
         workout_id=str(workout_id) if workout_id else None,
         figures=figures,
         usual_of=len(before) if any(f.usual for f in figures) else 0,
@@ -473,7 +477,7 @@ async def fetch(
     from vitals.normalize import normalize
 
     row = await _mine(session, user, activity_id)
-    assert row.started_at is not None  # `_mine` leaves out the undated
+    assert row.started_at is not None
     user_id, timezone, kind = user.id, user.timezone, row.activity_type
     day = clock.day_of(row.started_at, "UTC")
     if not await missing_details(session, user_id=user_id, activity_id=activity_id, kind=kind):

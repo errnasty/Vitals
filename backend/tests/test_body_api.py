@@ -536,10 +536,13 @@ async def test_one_run_opens_with_laps_traces_zones_and_what_is_usual(
     await pg_session.commit()
 
     async with client() as http:
+        await http.put("/body/settings", headers=ME, json={"timezone": "Asia/Singapore"})
         run = (await http.get("/activities/r", headers=ME)).json()
         assert (await http.get("/activities/r", headers=OTHER)).status_code == 404
         assert (await http.get("/activities/nope", headers=ME)).status_code == 404
 
+    # Five past midnight in UTC is five past eight in Singapore.
+    assert (run["type_label"], run["time"]) == ("Running", "08:05")
     figures = {f["label"]: (f["value"], f["usual"]) for f in run["figures"]}
     assert figures["Distance"] == ("8.00 km", "8.00 km")
     assert figures["Pace"] == ("5:00 /km", "5:20 /km")

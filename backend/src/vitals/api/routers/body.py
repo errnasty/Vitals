@@ -84,8 +84,15 @@ async def stats_for(session: AsyncSession, user: AppUser, day: date | None = Non
 
 
 @router.get("/stats", response_model=StatsResponse)
-async def stats(user: CurrentUserDep, session: SessionDep) -> StatsResponse:
-    return await stats_for(session, user)
+async def stats(
+    user: CurrentUserDep,
+    session: SessionDep,
+    day: Annotated[date | None, Query(alias="date", description="Default: today")] = None,
+) -> StatsResponse:
+    """The stats as they stand today, or as they stood on an earlier day."""
+    if day is not None and day > clock.today(user.timezone):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "that day hasn't happened yet")
+    return await stats_for(session, user, day)
 
 
 def _strength_parts(inputs: Inputs, day: date) -> list[PartView]:

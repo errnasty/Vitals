@@ -327,6 +327,23 @@ async def test_stats_need_bodyweight_then_have_a_value(
     assert detail["history"][-1]["value"] == after["strength"]["value"]
 
 
+async def test_the_stats_can_be_read_as_they_stood_on_an_earlier_day(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    await _train_six_weeks(pg_session)
+    async with client() as http:
+        await http.put("/body/settings", headers=ME, json={"bodyweight_kg": 75})
+        now = (await http.get("/stats", headers=ME)).json()
+        same = (await http.get(f"/stats?date={TODAY}", headers=ME)).json()
+        # Before any training there was nothing to go on.
+        then = (await http.get(f"/stats?date={TODAY - timedelta(days=90)}", headers=ME)).json()
+        ahead = await http.get(f"/stats?date={TODAY + timedelta(days=3)}", headers=ME)
+    assert same == now
+    assert then["as_of"] == str(TODAY - timedelta(days=90))
+    assert then["strength"]["value"] is None and not then["stamina"]["trusted"]
+    assert ahead.status_code == 422
+
+
 async def test_a_race_goal_is_scored_against_the_prediction(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:

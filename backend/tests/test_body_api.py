@@ -468,6 +468,8 @@ async def test_nobody_reads_or_changes_someone_elses_body(
         assert await _log(http, OTHER) == []
         path = f"/gym/workouts/{mine[0]['id']}"
         body = {"date": TODAY.isoformat(), "sets": [_bench(1)]}
+        assert (await http.get(path, headers=ME)).json() == mine[0]
+        assert (await http.get(path, headers=OTHER)).status_code == 404
         assert (await http.put(path, headers=OTHER, json=body)).status_code == 404
         assert (await http.delete(path, headers=OTHER)).status_code == 404
         assert await _log(http) == mine

@@ -195,6 +195,11 @@ async def _mine(session: SessionDep, user_id: uuid.UUID, workout_id: uuid.UUID) 
     return workout
 
 
+@router.get("/gym/workouts/{workout_id}", response_model=WorkoutView)
+async def read_one(workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep) -> WorkoutView:
+    return _view(await _mine(session, user.id, workout_id))
+
+
 @router.put("/gym/workouts/{workout_id}", response_model=WorkoutView)
 async def save(
     workout_id: uuid.UUID, body: WorkoutInput, user: CurrentUserDep, session: SessionDep

@@ -67,6 +67,18 @@ class Endpoint:
     # is the reason this exists: it accepts either no parameters or all three, and
     # handing it a range without `_type` raises a plain ValueError.
     kwargs: tuple[tuple[str, Any], ...] = ()
+    # Requests the library really makes for one call, so the governor charges for all.
+    cost: int = 1
+    # Data that not every watch or account has. Garmin refusing it is normal, so a
+    # failure is recorded against the day and never makes the whole run "partial".
+    optional: bool = False
+    # Several entries can share a day, so a day is stored as the list of them — the
+    # same shape the per-day version of the endpoint returns.
+    group_days: bool = False
+    # Never split into days, because the parts only mean something together.
+    whole: bool = False
+    # Parameter names for the window, where the method will not take it by position.
+    window_names: tuple[str, str] | None = None
     note: str = ""
 
 
@@ -118,6 +130,18 @@ RANGE_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint(
         "weekly_intensity_minutes", "get_weekly_intensity_minutes", Kind.RANGE, DEFAULT_SPAN_DAYS
     ),
+    # Running threshold heart rate, pace and power. Three requests inside one call.
+    Endpoint(
+        "lactate_threshold",
+        "get_lactate_threshold",
+        Kind.RANGE,
+        DEFAULT_SPAN_DAYS,
+        kwargs=(("latest", False),),
+        cost=3,
+        optional=True,
+        whole=True,
+        window_names=("start_date", "end_date"),
+    ),
     # weeks= is capped at 52 per request, so the chunk is a year minus a day.
     Endpoint("weekly_stress", "get_weekly_stress", Kind.WEEKLY, 364),
 )
@@ -137,12 +161,69 @@ DAILY_ENDPOINTS: tuple[Endpoint, ...] = (
     Endpoint(
         "body_battery_events", "get_body_battery_events", Kind.DAY, in_backfill=False, recent_days=2
     ),
+    # Garmin's own strength estimates, one entry per exercise it has seen enough of.
+    Endpoint("one_rep_max", "get_one_rep_max", Kind.DAY, in_backfill=False, optional=True),
 )
 
-# Fetched once per activity, keyed by activity id rather than by date.
-ACTIVITY_ENDPOINTS: tuple[str, ...] = ("activity", "activity_details", "activity_splits")
+# The state of the account right now, stored undated: bronze keeps a new version only
+# when the answer changes, which makes the history of these a by-product.
+SNAPSHOT_ENDPOINTS: tuple[Endpoint, ...] = (
+    Endpoint(
+        "personal_records",
+        "get_personal_record",
+        Kind.NO_ARGS,
+        in_backfill=False,
+        kwargs=(("include_history", True),),
+        optional=True,
+    ),
+)
 
-ALL_ENDPOINTS: tuple[Endpoint, ...] = RANGE_ENDPOINTS + DAILY_ENDPOINTS
+# How the past is filled in for data the daily run asks about one day at a time.
+# Readiness has a range version; it is used here rather than daily because the per-day
+# call is the one with a track record, and this one only has to work eventually.
+HISTORY_RANGE: dict[str, Endpoint] = {
+    "training_readiness": Endpoint(
+        "training_readiness",
+        "get_training_readiness_range",
+        Kind.RANGE,
+        SLEEP_STEPS_SPAN_DAYS,
+        optional=True,
+        group_days=True,
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityDetail:
+    """Fetched once per activity, keyed by activity id rather than by date."""
+
+    name: str
+    method: str
+    # Garmin's activity type keys this applies to; None means every activity.
+    types: frozenset[str] | None = None
+    optional: bool = False
+
+    def applies_to(self, activity_type: str | None) -> bool:
+        return self.types is None or activity_type in self.types
+
+
+STRENGTH_TYPES = frozenset({"strength_training", "hiit"})
+
+ACTIVITY_DETAIL: tuple[ActivityDetail, ...] = (
+    ActivityDetail("activity", "get_activity"),
+    ActivityDetail("activity_details", "get_activity_details"),
+    ActivityDetail("activity_splits", "get_activity_splits"),
+    ActivityDetail("activity_hr_zones", "get_activity_hr_in_timezones", optional=True),
+    ActivityDetail(
+        "activity_exercise_sets",
+        "get_activity_exercise_sets",
+        types=STRENGTH_TYPES,
+        optional=True,
+    ),
+)
+ACTIVITY_ENDPOINTS: tuple[str, ...] = tuple(d.name for d in ACTIVITY_DETAIL)
+
+ALL_ENDPOINTS: tuple[Endpoint, ...] = RANGE_ENDPOINTS + DAILY_ENDPOINTS + SNAPSHOT_ENDPOINTS
 BY_NAME: dict[str, Endpoint] = {e.name: e for e in ALL_ENDPOINTS}
 
 
@@ -160,11 +241,11 @@ def chunks(start: date, end: date, span_days: int | None) -> Iterator[tuple[date
         cursor = chunk_end + timedelta(days=1)
 
 
-def derive_date(item: Any) -> date | None:
+def derive_date(item: Any, keys: tuple[str, ...] = DATE_KEYS) -> date | None:
     """Best-effort calendar date for one item of a range response."""
     if not isinstance(item, dict):
         return None
-    for key in DATE_KEYS:
+    for key in keys:
         value = item.get(key)
         if isinstance(value, str) and len(value) >= 10:
             try:
@@ -204,3 +285,27 @@ def split_dated(payload: Any) -> list[tuple[date, Any]] | None:
             return None
         pairs.append((day, item))
     return pairs
+
+
+def dates_inside(payload: Any, depth: int = 0) -> set[date]:
+    """Every day mentioned in a response that was stored whole.
+
+    Some endpoints wrap their days in a summary envelope under a name that differs per
+    endpoint. Which days had data is still answerable without knowing the name.
+    """
+    found: set[date] = set()
+    if depth > 4:
+        return found
+    if isinstance(payload, dict):
+        # Biometric history names its days by period: `from` and `until`.
+        day = derive_date(payload, (*DATE_KEYS, "from"))
+        # Only leaves: the envelope's own `startDate` is the question, not an answer.
+        nested = [v for v in payload.values() if isinstance(v, dict | list) and v]
+        if day is not None and not any(dates_inside(v, depth + 1) for v in nested):
+            found.add(day)
+        for value in nested:
+            found |= dates_inside(value, depth + 1)
+    elif isinstance(payload, list):
+        for item in payload:
+            found |= dates_inside(item, depth + 1)
+    return found

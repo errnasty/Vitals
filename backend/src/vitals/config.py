@@ -160,6 +160,11 @@ class Settings(BaseSettings):
     # costs a few empty responses rather than an error.
     backfill_years: int = Field(default=5, validation_alias="VITALS_BACKFILL_YEARS")
 
+    # How many requests one sync may spend filling holes. Days with no range endpoint
+    # cost seven each, so this is about three weeks of history per run, in roughly
+    # eight minutes. Zero turns the repair pass off.
+    repair_requests_per_run: int = Field(default=150, validation_alias="VITALS_REPAIR_REQUESTS")
+
     # ── AI ──────────────────────────────────────────────────────────────────────
     # Everything above this line works with none of it set. The daily brief composes
     # itself in Python when there is no key, so an unconfigured deployment loses the

@@ -138,15 +138,15 @@ def test_every_catalogued_endpoint_exists_on_the_library() -> None:
     """A rename upstream should fail here, not at 3am in a cron job."""
     from garminconnect import Garmin
 
-    from vitals.sources.garmin.endpoints import ALL_ENDPOINTS
+    from vitals.sources.garmin.endpoints import ACTIVITY_DETAIL, ALL_ENDPOINTS, HISTORY_RANGE
 
     for endpoint in ALL_ENDPOINTS:
         assert callable(getattr(Garmin, endpoint.method, None)), endpoint.method
     assert callable(Garmin.get_activities_by_date)
-    for _, method in __import__(
-        "vitals.sources.garmin.source", fromlist=["ACTIVITY_DETAIL"]
-    ).ACTIVITY_DETAIL:
-        assert callable(getattr(Garmin, method, None)), method
+    for detail in ACTIVITY_DETAIL:
+        assert callable(getattr(Garmin, detail.method, None)), detail.method
+    for endpoint in HISTORY_RANGE.values():
+        assert callable(getattr(Garmin, endpoint.method, None)), endpoint.method
 
 
 def test_range_endpoints_declare_a_span_limit() -> None:

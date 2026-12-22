@@ -86,6 +86,56 @@ class ActivityRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SetRecord:
+    position: int
+    category: str | None = None
+    exercise: str | None = None
+    reps: int | None = None
+    weight_kg: float | None = None
+    duration_s: float | None = None
+    started_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ZoneRecord:
+    zone: int
+    seconds: float
+    low_bpm: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityParts:
+    """The sets or zones of one activity, always the complete list.
+
+    Complete matters: a set deleted in Garmin Connect has to disappear here, so the
+    writer replaces an activity's parts rather than merging into them.
+    """
+
+    external_id: str
+    sets: tuple[SetRecord, ...] | None = None
+    zones: tuple[ZoneRecord, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordRecord:
+    external_id: str
+    type_id: int
+    value: float
+    label: str | None = None
+    unit: str | None = None
+    activity_type: str | None = None
+    activity_external_id: str | None = None
+    achieved_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OneRepMaxRecord:
+    exercise: str
+    calendar_date: date
+    value_kg: float
+
+
+@dataclass(frozen=True, slots=True)
 class Normalized:
     """Everything one bronze payload yields. Empty is a legitimate answer."""
 
@@ -93,13 +143,24 @@ class Normalized:
     samples: list[Sample] = field(default_factory=list)
     sleep: list[SleepRecord] = field(default_factory=list)
     activities: list[ActivityRecord] = field(default_factory=list)
+    parts: list[ActivityParts] = field(default_factory=list)
+    records: list[RecordRecord] = field(default_factory=list)
+    one_rep_maxes: list[OneRepMaxRecord] = field(default_factory=list)
 
     def __bool__(self) -> bool:
-        return bool(self.daily or self.samples or self.sleep or self.activities)
+        return self.row_count > 0
 
     @property
     def row_count(self) -> int:
-        return len(self.daily) + len(self.samples) + len(self.sleep) + len(self.activities)
+        return (
+            len(self.daily)
+            + len(self.samples)
+            + len(self.sleep)
+            + len(self.activities)
+            + len(self.parts)
+            + len(self.records)
+            + len(self.one_rep_maxes)
+        )
 
 
 EMPTY = Normalized()

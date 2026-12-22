@@ -24,6 +24,51 @@ DAY = date(2026, 8, 21)
 NOON_MS = int(datetime(2026, 8, 21, 6, 0, tzinfo=UTC).timestamp() * 1000)
 
 PAYLOADS: dict[str, object] = {
+    "activity_exercise_sets": {
+        "activityId": 123,
+        "exerciseSets": [
+            {
+                "exercises": [
+                    {"category": "ROW", "name": None, "probability": 12.0},
+                    {"category": "BENCH_PRESS", "name": "BARBELL_BENCH_PRESS", "probability": 86.0},
+                ],
+                "duration": 31.5,
+                "repetitionCount": 8,
+                "weight": 62500.0,
+                "setType": "ACTIVE",
+                "startTime": "2026-08-21T06:02:00.0",
+            },
+            {"exercises": [], "duration": 90.0, "setType": "REST"},
+            {
+                "exercises": [{"category": "UNKNOWN", "name": None, "probability": 100.0}],
+                "duration": 20.0,
+                "repetitionCount": 12,
+                "weight": -1.0,
+                "setType": "ACTIVE",
+            },
+        ],
+    },
+    "activity_hr_zones": [
+        {"zoneNumber": 1, "secsInZone": 310.2, "zoneLowBoundary": 98},
+        {"zoneNumber": 2, "secsInZone": 1204.0, "zoneLowBoundary": 117},
+    ],
+    "personal_records": [
+        {
+            "id": 991,
+            "typeId": 3,
+            "activityId": 123,
+            "activityType": "running",
+            "value": 1412.5,
+            "prStartTimeGmt": NOON_MS,
+        },
+        {"id": 992, "typeId": 12, "activityId": 0, "activityType": None, "value": 31044.0},
+    ],
+    "one_rep_max": [{"exerciseType": "BARBELL_BENCH_PRESS", "oneRepMax": 82500.0}],
+    "lactate_threshold": {
+        "speed": [{"from": "2026-08-21", "until": "2026-08-21", "value": 0.3222}],
+        "heart_rate": [{"from": "2026-08-21", "until": "2026-08-21", "value": 168.0}],
+        "power": [],
+    },
     "user_summary": {
         "calendarDate": "2026-08-21",
         "totalSteps": 12043,
@@ -195,7 +240,7 @@ def _run(endpoint: str, *, calendar_date: date | None = DAY, entity_key: str | N
             endpoint=endpoint,
             payload=PAYLOADS[endpoint],
             calendar_date=calendar_date,
-            entity_key=entity_key,
+            entity_key=entity_key or ("123" if endpoint == "activity_hr_zones" else None),
         )
     )
 
@@ -601,3 +646,35 @@ def test_a_reported_total_is_never_overruled_by_the_stage_sum() -> None:
     )
 
     assert _values(normalized)[c.SLEEP_DURATION] == 26000
+
+
+def test_exercise_sets_drop_rests_and_convert_grams() -> None:
+    (part,) = _run("activity_exercise_sets").parts
+    assert part.sets is not None
+    assert [s.position for s in part.sets] == [0, 1]
+    bench, unknown = part.sets
+    # The likelier guess wins, and grams become kilograms.
+    assert (bench.exercise, bench.reps, bench.weight_kg) == ("BARBELL_BENCH_PRESS", 8, 62.5)
+    # "No weight entered" is not a weight, and an unrecognised movement has no name.
+    assert (unknown.category, unknown.exercise, unknown.weight_kg) == (None, None, None)
+
+
+def test_threshold_speed_is_read_in_metres_per_second() -> None:
+    values = _values(_run("lactate_threshold"))
+    assert values[c.LACTATE_THRESHOLD_SPEED] == pytest.approx(3.222)
+    assert values[c.LACTATE_THRESHOLD_HR] == 168
+
+
+def test_a_one_rep_max_in_kilograms_is_not_divided_again() -> None:
+    for sent in (82500.0, 82.5):
+        payload = [{"exerciseType": "SQUAT", "value": sent}]
+        found = NORMALIZERS["one_rep_max"].fn(
+            Bronze(endpoint="one_rep_max", payload=payload, calendar_date=DAY)
+        )
+        assert found.one_rep_maxes[0].value_kg == 82.5
+
+
+def test_an_unknown_record_type_keeps_its_number() -> None:
+    known, unknown = _run("personal_records").records
+    assert known.label == "Fastest 5 km"
+    assert (unknown.label, unknown.value, unknown.activity_external_id) == (None, 31044.0, None)

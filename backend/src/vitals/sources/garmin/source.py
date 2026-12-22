@@ -17,14 +17,14 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.db.models import GARMIN_TOKENS, RawPayload, SourceConnection, SyncRun
-from vitals.ingest import files
+from vitals.ingest import coverage, files
 from vitals.ingest.raw_store import RawRecord, RawStore, StoreResult
 from vitals.logging import get_logger
 from vitals.security.vault import CredentialVault
@@ -36,7 +36,12 @@ from vitals.sources.garmin.client import (
     NeedsReauth,
     RateLimited,
 )
-from vitals.sources.garmin.endpoints import split_dated
+from vitals.sources.garmin.endpoints import (
+    ACTIVITY_DETAIL,
+    ActivityDetail,
+    dates_inside,
+    split_dated,
+)
 from vitals.sources.garmin.governor import (
     BudgetExhausted,
     CircuitOpen,
@@ -44,18 +49,16 @@ from vitals.sources.garmin.governor import (
     RateGovernor,
     RateLimits,
 )
-from vitals.sources.garmin.plan import PlannedCall, plan_backfill, plan_incremental
+from vitals.sources.garmin.plan import (
+    PlannedCall,
+    plan_backfill,
+    plan_incremental,
+    plan_repair,
+)
 
 log = get_logger(__name__)
 
 SOURCE = "garmin"
-
-# Detail fetched once per activity, all of it immutable after the fact.
-ACTIVITY_DETAIL: tuple[tuple[str, str], ...] = (
-    ("activity", "get_activity"),
-    ("activity_details", "get_activity_details"),
-    ("activity_splits", "get_activity_splits"),
-)
 
 # The original recording, one request per activity, and the reason there is a cap.
 #
@@ -69,6 +72,17 @@ ACTIVITY_DETAIL: tuple[tuple[str, str], ...] = (
 FIT_KIND = "fit"
 FIT_PER_RUN = 25
 
+# How far back the repair pass treats a hole as urgent; older days wait their turn.
+REPAIR_DAYS = 30
+# Exercise sets get corrected by hand in Garmin Connect after the workout, unlike
+# everything else about an activity, so recent ones are read again.
+SETS_RECHECK_DAYS = 3
+# After the breaker opens, how long before one run may test whether Garmin is back.
+# Without this it never closes: only a success resets it, and nothing may try.
+BREAKER_RETRY = timedelta(hours=1)
+
+_BY_DAY = frozenset(coverage.DAY_ENDPOINTS)
+
 ClientFactory = Callable[[str, RateGovernor], Awaitable[GarminClient]]
 
 
@@ -77,6 +91,9 @@ class _Progress:
     requests: int = 0
     result: StoreResult = StoreResult()
     failures: list[str] = field(default_factory=list)
+
+
+AfterPlan = Callable[[GarminClient, uuid.UUID, _Progress], Awaitable[None]]
 
 
 class GarminSource:
@@ -108,10 +125,63 @@ class GarminSource:
     async def backfill(self, *, start: date, end: date) -> SyncOutcome:
         return await self._run(plan_backfill(start=start, end=end), kind="backfill")
 
+    async def repair(
+        self, *, max_requests: int, since: date | None = None, details: bool = True
+    ) -> SyncOutcome:
+        """Fill holes: the last month first, then history, then unseen activity detail.
+
+        Safe to run as often as you like. When nothing is missing it plans nothing and
+        makes no request, not even the one that resumes the session.
+        """
+        report = await self.coverage(since=since)
+        plan = plan_repair(
+            report.gaps, today=self._today(), limit=max_requests, recent_days=REPAIR_DAYS
+        )
+        room = max_requests - sum(call.cost for call in plan)
+        wanted = (
+            [(detail, pair) for detail in report.details for pair in detail.wanted][:room]
+            if details
+            else []
+        )
+        if not plan and not wanted:
+            return SyncOutcome(status=SUCCESS)
+
+        async def fill_details(client: GarminClient, run_id: uuid.UUID, p: _Progress) -> None:
+            by_name = {d.name: d for d in ACTIVITY_DETAIL}
+            for held, (activity_id, day) in wanted:
+                if held.name == FIT_KIND:
+                    await self._download_recordings(client, [(activity_id, day)], progress=p)
+                else:
+                    await self._fetch_detail(
+                        client, by_name[held.name], activity_id, day, run_id=run_id, progress=p
+                    )
+
+        return await self._run(plan, kind="repair", after=fill_details)
+
+    async def coverage(self, *, since: date | None = None) -> coverage.Coverage:
+        """What exists, up to yesterday: today is always unfinished."""
+        until = self._today() - timedelta(days=1)
+        if since is None:
+            since = await coverage.first_day(self._session, user_id=self._user_id)
+        if since is None:
+            since = until - timedelta(days=REPAIR_DAYS - 1)
+        return await coverage.load(
+            self._session, user_id=self._user_id, since=min(since, until), until=until
+        )
+
     # ── the run ────────────────────────────────────────────────────────────────
 
-    async def _run(self, plan: list[PlannedCall], *, kind: str) -> SyncOutcome:
+    async def _run(
+        self, plan: list[PlannedCall], *, kind: str, after: AfterPlan | None = None
+    ) -> SyncOutcome:
         connection = await self._connection()
+        threshold = self._limits.failure_threshold
+        last = connection.last_attempt_at
+        if connection.consecutive_failures >= threshold and (
+            last is None or datetime.now(UTC) - last >= BREAKER_RETRY
+        ):
+            # Half-open: enough room for one call. If that fails too, it opens again.
+            connection.consecutive_failures = threshold - 1
         governor = RateGovernor(
             limits=self._limits,
             state=GovernorState(
@@ -126,7 +196,9 @@ class GarminSource:
         await self._session.commit()
 
         log.info("garmin.sync_started", run_id=str(run.id), kind=kind, planned_calls=len(plan))
-        outcome = await self._execute(plan, run_id=run.id, governor=governor, connection=connection)
+        outcome = await self._execute(
+            plan, run_id=run.id, governor=governor, connection=connection, after=after
+        )
 
         run.status = outcome.status
         run.requests_made = outcome.requests
@@ -155,6 +227,7 @@ class GarminSource:
         run_id: uuid.UUID,
         governor: RateGovernor,
         connection: SourceConnection,
+        after: AfterPlan | None = None,
     ) -> SyncOutcome:
         try:
             # Before connecting, not after: resuming a session is itself a network
@@ -187,6 +260,8 @@ class GarminSource:
             for call in plan:
                 await self._execute_call(client, call, run_id=run_id, progress=progress)
             await self._sync_activities(client, plan, run_id=run_id, progress=progress)
+            if after is not None:
+                await after(client, run_id, progress)
         except NeedsReauth as exc:
             stopped = str(exc)
             connection.status = "needs_reauth"
@@ -209,7 +284,8 @@ class GarminSource:
         progress: _Progress,
     ) -> None:
         try:
-            payload = await client.call(call.method, *call.args, **call.kwargs)
+            extra = {"cost": call.cost} if call.cost > 1 else {}
+            payload = await client.call(call.method, *call.args, **call.kwargs, **extra)
         except (NeedsReauth, RateLimited):
             # The two that mean stop: the credentials are bad, or Garmin has asked
             # us to back off. Carrying on past either is how an account gets locked.
@@ -218,7 +294,9 @@ class GarminSource:
             # One endpoint failing is not the run failing: the rest of the window is
             # still worth having, and bronze makes the missing piece re-fetchable.
             log.warning("garmin.endpoint_failed", endpoint=call.endpoint, error=str(exc))
-            progress.failures.append(f"{call.endpoint}: {exc}")
+            await self._mark_failed(call)
+            if not call.optional:
+                progress.failures.append(f"{call.endpoint}: {exc}")
             return
         except Exception as exc:  # noqa: BLE001 - see below
             # Anything the library throws that is not one of ours.
@@ -236,14 +314,49 @@ class GarminSource:
                 method=call.method,
                 error=f"{type(exc).__name__}: {exc}",
             )
+            await self._mark_failed(call)
             progress.failures.append(f"{call.endpoint}: {type(exc).__name__}: {exc}")
             return
 
         if payload is None or payload == [] or payload == {}:
+            await self._mark_answered(call, set(), stored_by_day=True)
             return
 
         records = self._records_for(call, payload)
         progress.result += await self._store.store(records, sync_run_id=run_id)
+
+        by_day = call.calendar_date is not None or len(records) > 1
+        if by_day:
+            days = {r.calendar_date for r in records if r.calendar_date is not None}
+        else:
+            days = dates_inside(payload)
+        await self._mark_answered(call, days, stored_by_day=by_day)
+
+    async def _mark_answered(
+        self, call: PlannedCall, days: set[date], *, stored_by_day: bool
+    ) -> None:
+        """Remember which days of a finished call had nothing in them."""
+        if call.spec is None or call.window is None or call.endpoint not in _BY_DAY:
+            return
+        await coverage.mark(
+            self._session,
+            user_id=self._user_id,
+            endpoint=call.endpoint,
+            outcomes=coverage.outcomes_for(call.window, days, stored_by_day),
+        )
+
+    async def _mark_failed(self, call: PlannedCall) -> None:
+        if call.spec is None or call.window is None or call.endpoint not in _BY_DAY:
+            return
+        start, end = call.window
+        await coverage.mark(
+            self._session,
+            user_id=self._user_id,
+            endpoint=call.endpoint,
+            outcomes=[
+                (start + timedelta(days=n), None, "error") for n in range((end - start).days + 1)
+            ],
+        )
 
     def _records_for(self, call: PlannedCall, payload: Any) -> list[RawRecord]:
         """Explode one response into bronze rows, one per day where possible.
@@ -255,7 +368,17 @@ class GarminSource:
         if call.calendar_date is not None:
             return [RawRecord(call.endpoint, payload, calendar_date=call.calendar_date)]
 
-        dated = split_dated(payload)
+        if call.spec is not None and call.window is None:
+            # A snapshot of the account, about no day in particular.
+            return [RawRecord(call.endpoint, payload)]
+
+        whole = call.spec is not None and call.spec.whole
+        dated = None if whole else split_dated(payload)
+        if dated is not None and call.spec is not None and call.spec.group_days:
+            grouped: dict[date, list[Any]] = {}
+            for day, item in dated:
+                grouped.setdefault(day, []).append(item)
+            dated = list(grouped.items())
         if dated is not None:
             return [RawRecord(call.endpoint, item, calendar_date=day) for day, item in dated]
 
@@ -281,29 +404,68 @@ class GarminSource:
         if not any(call.endpoint == "activities" for call in plan):
             return
 
-        known = await self._store.known_entity_keys("activity")
         summaries = await self._activity_summaries(run_id)
-
-        for activity_id, day in summaries:
-            if activity_id in known:
-                continue
-            for endpoint, method in ACTIVITY_DETAIL:
-                try:
-                    payload = await client.call(method, activity_id)
-                except GarminError as exc:
-                    if isinstance(exc, NeedsReauth | RateLimited):
-                        raise
-                    log.warning("garmin.activity_failed", activity_id=activity_id, error=str(exc))
-                    progress.failures.append(f"{endpoint} {activity_id}: {exc}")
-                    break
-                if payload is None:
-                    continue
-                progress.result += await self._store.store(
-                    [RawRecord(endpoint, payload, calendar_date=day, entity_key=activity_id)],
-                    sync_run_id=run_id,
+        fresh_since = self._today() - timedelta(days=SETS_RECHECK_DAYS)
+        for detail in ACTIVITY_DETAIL:
+            known = await coverage.answered_entities(
+                self._session, user_id=self._user_id, endpoint=detail.name
+            )
+            for activity_id, day, kind in summaries:
+                recheck = (
+                    detail.name == "activity_exercise_sets"
+                    and day is not None
+                    and day >= fresh_since
                 )
+                if detail.applies_to(kind) and (recheck or activity_id not in known):
+                    await self._fetch_detail(
+                        client, detail, activity_id, day, run_id=run_id, progress=progress
+                    )
 
-        await self._download_recordings(client, summaries, progress=progress)
+        await self._download_recordings(
+            client, [(key, day) for key, day, _ in summaries], progress=progress
+        )
+
+    async def _fetch_detail(
+        self,
+        client: GarminClient,
+        detail: ActivityDetail,
+        activity_id: str,
+        day: date | None,
+        *,
+        run_id: uuid.UUID,
+        progress: _Progress,
+    ) -> None:
+        """One kind of detail for one activity, remembering an empty or failed answer."""
+        try:
+            payload = await client.call(detail.method, activity_id)
+        except GarminError as exc:
+            if isinstance(exc, NeedsReauth | RateLimited):
+                raise
+            log.warning(
+                "garmin.activity_failed",
+                activity_id=activity_id,
+                detail=detail.name,
+                error=str(exc),
+            )
+            if not detail.optional:
+                progress.failures.append(f"{detail.name} {activity_id}: {exc}")
+            await self._mark_entity(detail.name, activity_id, "error")
+            return
+        if payload is None or payload == [] or payload == {}:
+            await self._mark_entity(detail.name, activity_id, "empty")
+            return
+        progress.result += await self._store.store(
+            [RawRecord(detail.name, payload, calendar_date=day, entity_key=activity_id)],
+            sync_run_id=run_id,
+        )
+
+    async def _mark_entity(self, endpoint: str, activity_id: str, outcome: str) -> None:
+        await coverage.mark(
+            self._session,
+            user_id=self._user_id,
+            endpoint=endpoint,
+            outcomes=[(None, activity_id, outcome)],
+        )
 
     async def _download_recordings(
         self,
@@ -346,9 +508,11 @@ class GarminSource:
             except Exception as exc:  # noqa: BLE001 - an enrichment never fails a sync
                 log.warning("garmin.fit_failed", activity_id=activity_id, error=str(exc))
                 progress.failures.append(f"fit {activity_id}: {exc}")
+                await self._mark_entity(FIT_KIND, activity_id, "error")
                 continue
 
             if not isinstance(blob, bytes | bytearray) or not blob:
+                await self._mark_entity(FIT_KIND, activity_id, "empty")
                 continue
 
             result = await files.put(
@@ -370,25 +534,33 @@ class GarminSource:
             remaining=max(0, len(summaries) - len(have) - len(wanted)),
         )
 
-    async def _activity_summaries(self, run_id: uuid.UUID) -> list[tuple[str, date | None]]:
-        """Activity ids from the summaries this run just stored."""
+    async def _activity_summaries(
+        self, run_id: uuid.UUID
+    ) -> list[tuple[str, date | None, str | None]]:
+        """Activity ids, days and types from the summaries this run was given."""
         result = await self._session.execute(
             select(RawPayload.payload, RawPayload.calendar_date).where(
                 RawPayload.user_id == self._user_id,
                 RawPayload.source == SOURCE,
                 RawPayload.endpoint == "activities",
-                RawPayload.sync_run_id == run_id,
+                # Seen by this run, not first stored by it. A summary that has not
+                # changed keeps the run id that first stored it, and filtering on that
+                # is how activities past the download cap were never looked at again.
+                RawPayload.last_seen_at
+                >= select(SyncRun.started_at).where(SyncRun.id == run_id).scalar_subquery(),
             )
         )
-        summaries: list[tuple[str, date | None]] = []
+        summaries: dict[str, tuple[str, date | None, str | None]] = {}
         for payload, day in result.all():
             for item in payload if isinstance(payload, list) else [payload]:
                 if not isinstance(item, dict):
                     continue
                 activity_id = item.get("activityId")
                 if activity_id is not None:
-                    summaries.append((str(activity_id), day))
-        return summaries
+                    kind = item.get("activityType")
+                    key = kind.get("typeKey") if isinstance(kind, dict) else None
+                    summaries[str(activity_id)] = (str(activity_id), day, key)
+        return list(summaries.values())
 
     # ── state transitions ──────────────────────────────────────────────────────
 

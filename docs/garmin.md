@@ -260,3 +260,28 @@ hash-deduped — which is what makes an interrupted pull safe to simply run agai
   That detail accrues from the day you connect, forwards.
 - **Garmin has nothing from before your account existed.** Overshooting costs a few
   empty responses rather than an error, which is why the reach is set in years.
+
+## Is anything missing?
+
+`vitals coverage` prints, for every kind of data, how many days exist, how many Garmin had
+nothing for, and how many are gaps. It makes no requests and exits 1 when there are gaps.
+
+A day is one of:
+
+| | |
+| --- | --- |
+| data | fetched after the day was over |
+| none | asked after the day was over; Garmin had nothing (the watch was off, or lacks the feature) |
+| refused | failed three times in a row, so it is no longer asked for |
+| gap | never asked for, or last fetched while the day was still going |
+
+Every scheduled sync ends with a repair pass that spends up to `VITALS_REPAIR_REQUESTS`
+(default 150) on gaps: the last 30 days first, then older history newest-first, then
+activity detail that old activities never had. Data that can only be asked for one day at
+a time costs seven requests a day, so a year of it arrives over about four days of syncs.
+Run it by hand with `vitals repair`, or preview it with `vitals repair --dry-run`.
+
+The newest endpoints (`one_rep_max`, `lactate_threshold`, `personal_records`, heart-rate
+zones and exercise sets) were written from the library's documentation. Until a real
+account has answered, watch the logs for `normalize.barren_payloads`: it names the keys
+Garmin really sent, without any values.

@@ -22,20 +22,30 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import Select, and_, or_, select
+from sqlalchemy import Select, and_, delete, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.db.bulk import chunked
-from vitals.db.models import Activity, MetricDaily, MetricSample, RawPayload, SleepSession
+from vitals.db.models import (
+    Activity,
+    ActivityZone,
+    ExerciseSet,
+    MetricDaily,
+    MetricSample,
+    OneRepMax,
+    PersonalRecord,
+    RawPayload,
+    SleepSession,
+)
 from vitals.logging import get_logger
 from vitals.normalize import canonical as c
 from vitals.normalize.garmin import NORMALIZERS, SOURCE
-from vitals.normalize.model import Bronze, Normalized
+from vitals.normalize.model import ActivityParts, Bronze, Normalized, OneRepMaxRecord, RecordRecord
 
 log = get_logger(__name__)
 
@@ -68,6 +78,8 @@ class NormalizeResult:
     samples: int = 0
     sleep: int = 0
     activities: int = 0
+    # Sets, zones, records and one-rep estimates.
+    training: int = 0
     rejected: int = 0
     coverage: list[EndpointCoverage] = field(default_factory=list)
     # Endpoints sitting in bronze that nothing knows how to read yet.
@@ -75,7 +87,7 @@ class NormalizeResult:
 
     @property
     def rows(self) -> int:
-        return self.daily + self.samples + self.sleep + self.activities
+        return self.daily + self.samples + self.sleep + self.activities + self.training
 
 
 # How many keys of an empty payload are worth naming. Raised from 12 after the
@@ -252,7 +264,78 @@ class SilverWriter:
         result.activities = await self._upsert(
             Activity, list(activities.values()), "uq_activity_external"
         )
+        result.training = await self._write_training(batch)
         return result
+
+    async def _write_training(self, batch: Sequence[tuple[uuid.UUID, Normalized]]) -> int:
+        """Sets, zones, records and one-rep estimates. The newest payload of a key wins."""
+        sets: dict[str, tuple[uuid.UUID, ActivityParts]] = {}
+        zones: dict[str, tuple[uuid.UUID, ActivityParts]] = {}
+        records: dict[str, tuple[uuid.UUID, RecordRecord]] = {}
+        maxes: dict[tuple[str, date], tuple[uuid.UUID, OneRepMaxRecord]] = {}
+        for payload_id, normalized in batch:
+            for part in normalized.parts:
+                if part.sets is not None:
+                    sets[part.external_id] = (payload_id, part)
+                if part.zones is not None:
+                    zones[part.external_id] = (payload_id, part)
+            for record in normalized.records:
+                records[record.external_id] = (payload_id, record)
+            for best in normalized.one_rep_maxes:
+                maxes[(best.exercise, best.calendar_date)] = (payload_id, best)
+
+        written = await self._replace(
+            ExerciseSet,
+            list(sets),
+            [
+                self._row(pid, item, activity_external_id=key)
+                for key, (pid, part) in sets.items()
+                for item in part.sets or ()
+            ],
+        )
+        written += await self._replace(
+            ActivityZone,
+            list(zones),
+            [
+                self._row(pid, item, activity_external_id=key)
+                for key, (pid, part) in zones.items()
+                for item in part.zones or ()
+            ],
+        )
+        written += await self._upsert(
+            PersonalRecord,
+            [self._row(pid, item) for pid, item in records.values()],
+            "uq_personal_record_external",
+        )
+        written += await self._upsert(
+            OneRepMax, [self._row(pid, item) for pid, item in maxes.values()], "uq_one_rep_max_day"
+        )
+        return written
+
+    def _row(self, payload_id: uuid.UUID, record: Any, **extra: Any) -> dict[str, Any]:
+        return {
+            "id": uuid.uuid4(),
+            "user_id": self._user_id,
+            "source": self._source,
+            "raw_payload_id": payload_id,
+            **asdict(record),
+            **extra,
+        }
+
+    async def _replace(self, model: Any, keys: list[str], rows: list[dict[str, Any]]) -> int:
+        """Swap out every part of these activities, so one deleted upstream goes too."""
+        if not keys:
+            return 0
+        await self._session.execute(
+            delete(model).where(
+                model.user_id == self._user_id,
+                model.source == self._source,
+                model.activity_external_id.in_(keys),
+            )
+        )
+        for group in chunked(rows):
+            await self._session.execute(pg_insert(model).values(group))
+        return len(rows)
 
     async def _upsert(self, model: Any, rows: list[dict[str, Any]], constraint: str) -> int:
         if not rows:
@@ -409,6 +492,7 @@ async def _run_endpoint(
             total.samples += written.samples
             total.sleep += written.sleep
             total.activities += written.activities
+            total.training += written.training
             total.rejected += written.rejected
 
         last = page[-1]

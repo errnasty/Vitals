@@ -49,6 +49,11 @@ log = get_logger(__name__)
 NEEDS_MFA = "needs_mfa"
 
 
+def _refused(exc: Exception) -> bool:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500
+
+
 class GarminError(RuntimeError):
     """Base class for connector failures that callers are expected to handle."""
 
@@ -99,13 +104,14 @@ class GarminClient:
         tokens: str = self._garmin.client.dumps()
         return tokens
 
-    async def call(self, method: str, *args: Any, **kwargs: Any) -> Any:
-        """One governed API call.
+    async def call(self, method: str, *args: Any, cost: int = 1, **kwargs: Any) -> Any:
+        """One governed API call. `cost` is how many requests the library makes for it.
 
         A 404 is data, not a failure: Garmin returns it for days a device recorded
         nothing, and a gap in a backfill window must not stop the run.
         """
-        await self._governor.acquire()
+        for _ in range(max(1, cost)):
+            await self._governor.acquire()
         fn: Callable[..., Any] = getattr(self._garmin, method)
         try:
             result = await asyncio.to_thread(fn, *args, **kwargs)
@@ -122,7 +128,12 @@ class GarminClient:
             log.debug("garmin.not_found", method=method, args=[str(a) for a in args])
             return None
         except GarminConnectConnectionError as exc:
-            self._governor.record_failure()
+            if _refused(exc):
+                # Garmin is up and said no to this one question (a watch without the
+                # feature, a date it dislikes). That is not evidence of an outage.
+                self._governor.record_success()
+            else:
+                self._governor.record_failure()
             raise GarminError(f"{method} failed: {exc}") from exc
 
         self._governor.record_success()

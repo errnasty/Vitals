@@ -431,6 +431,106 @@ def backfill(
 
 
 @app.command()
+def coverage(
+    days: int | None = typer.Option(None, "--days", help="Only the last N days"),
+    email: str | None = typer.Option(None, "--email", help="Account to report on"),
+) -> None:
+    """Show which days exist for each kind of data, and which are missing. No requests.
+
+    Exits 1 when there are gaps, so it can be used as a check.
+    """
+    configure_logging()
+    from datetime import timedelta
+
+    from vitals.db.session import dispose_engine, get_sessionmaker
+    from vitals.ingest.coverage import DATA, EMPTY, PARTIAL, REFUSED, Coverage
+    from vitals.ingest.pipeline import NoSuchUser, build_garmin_source, resolve_user
+
+    async def _load() -> Coverage | NoSuchUser:
+        try:
+            async with get_sessionmaker()() as session:
+                user = await resolve_user(session, email=email)
+                since = date.today() - timedelta(days=days) if days else None
+                return await build_garmin_source(session, user_id=user.id).coverage(since=since)
+        except NoSuchUser as exc:
+            return exc
+        finally:
+            await dispose_engine()
+
+    report = asyncio.run(_load())
+    if isinstance(report, NoSuchUser):
+        typer.secho(str(report), fg=typer.colors.YELLOW)
+        raise typer.Exit(1)
+
+    typer.echo(f"{report.since} to {report.until}")
+    typer.echo(f"{'':<26}{'days':>6}{'data':>7}{'none':>7}{'refused':>9}{'gaps':>7}")
+    for kind in report.types:
+        gaps = kind.gaps
+        half = kind.count(PARTIAL)
+        line = (
+            f"{kind.endpoint:<26}{len(kind.days):>6}{kind.count(DATA):>7}"
+            f"{kind.count(EMPTY):>7}{kind.count(REFUSED):>9}{len(gaps):>7}"
+        )
+        if gaps:
+            line += f"  {gaps[0]} … {gaps[-1]}" + (f" ({half} half-fetched)" if half else "")
+        typer.secho(line, fg=typer.colors.YELLOW if gaps else None)
+
+    typer.echo("")
+    typer.echo(f"{'per activity':<26}{'total':>6}{'done':>7}{'gaps':>7}")
+    for detail in report.details:
+        typer.secho(
+            f"{detail.name:<26}{detail.expected:>6}{detail.have:>7}{len(detail.wanted):>7}",
+            fg=typer.colors.YELLOW if detail.wanted else None,
+        )
+    typer.echo("")
+    if report.complete:
+        typer.secho("no unexplained gaps", fg=typer.colors.GREEN)
+        return
+    typer.echo("`vitals repair` fills these; every scheduled sync also does some.")
+    raise typer.Exit(1)
+
+
+@app.command()
+def repair(
+    requests: int = typer.Option(150, "--requests", min=1, help="Most requests to spend"),
+    email: str | None = typer.Option(None, "--email", help="Account to repair"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Print the plan, fetch nothing"),
+) -> None:
+    """Fetch missing days: the last 30 first, then older history."""
+    configure_logging()
+    from vitals.db.session import dispose_engine, get_sessionmaker
+    from vitals.ingest import backfill as history
+    from vitals.ingest.pipeline import NoSuchUser, build_garmin_source, resolve_user
+    from vitals.sources.garmin.plan import describe_plan, plan_repair
+
+    async def _run() -> Any:
+        try:
+            async with get_sessionmaker()() as session:
+                user = await resolve_user(session, email=email)
+                source = build_garmin_source(session, user_id=user.id)
+                if dry_run:
+                    report = await source.coverage()
+                    return plan_repair(report.gaps, today=date.today(), limit=requests)
+                outcome = await source.repair(max_requests=requests)
+                if outcome.stored:
+                    await history.rebuild(session, user_id=user.id, since=None)
+                return outcome
+        except NoSuchUser as exc:
+            return exc
+        finally:
+            await dispose_engine()
+
+    result = asyncio.run(_run())
+    if isinstance(result, NoSuchUser):
+        typer.secho(str(result), fg=typer.colors.YELLOW)
+        raise typer.Exit(1)
+    if dry_run:
+        typer.echo(describe_plan(result))
+        return
+    raise typer.Exit(_report(result))
+
+
+@app.command()
 def normalize(
     since: str | None = typer.Option(None, "--since", help="First day to rebuild, YYYY-MM-DD"),
     until: str | None = typer.Option(None, "--until", help="Last day (default: no limit)"),

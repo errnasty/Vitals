@@ -9,13 +9,16 @@ without a Garmin account.
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
 from vitals.sources.garmin.endpoints import (
     DAILY_ENDPOINTS,
+    HISTORY_RANGE,
     RANGE_ENDPOINTS,
+    SNAPSHOT_ENDPOINTS,
     Endpoint,
     Kind,
     chunks,
@@ -39,6 +42,16 @@ class PlannedCall:
     # request rather than from the payload's local timestamps.
     calendar_date: date | None = None
     window: tuple[date, date] | None = None
+    # The catalogue entry behind this call; None for the activity list.
+    spec: Endpoint | None = None
+
+    @property
+    def optional(self) -> bool:
+        return self.spec is not None and self.spec.optional
+
+    @property
+    def cost(self) -> int:
+        return self.spec.cost if self.spec is not None else 1
 
     def describe(self) -> str:
         arguments = ", ".join(str(a) for a in self.args)
@@ -64,19 +77,36 @@ def _range_calls(endpoint: Endpoint, start: date, end: date) -> list[PlannedCall
                     (_iso(chunk_end),),
                     {"weeks": weeks},
                     window=(chunk_start, chunk_end),
+                    spec=endpoint,
                 )
             )
         else:
+            window = (_iso(chunk_start), _iso(chunk_end))
+            names = endpoint.window_names
             calls.append(
                 PlannedCall(
                     endpoint.name,
                     endpoint.method,
-                    (_iso(chunk_start), _iso(chunk_end)),
-                    dict(endpoint.kwargs),
+                    () if names else window,
+                    dict(endpoint.kwargs)
+                    | (dict(zip(names, window, strict=True)) if names else {}),
                     window=(chunk_start, chunk_end),
+                    spec=endpoint,
                 )
             )
     return calls
+
+
+def _day_call(endpoint: Endpoint, day: date) -> PlannedCall:
+    return PlannedCall(
+        endpoint.name,
+        endpoint.method,
+        (_iso(day),),
+        dict(endpoint.kwargs),
+        calendar_date=day,
+        window=(day, day),
+        spec=endpoint,
+    )
 
 
 def plan_incremental(*, today: date, days: int = 7) -> list[PlannedCall]:
@@ -99,15 +129,12 @@ def plan_incremental(*, today: date, days: int = 7) -> list[PlannedCall]:
             continue
         for offset in range(min(endpoint.recent_days, days)):
             day = today - timedelta(days=offset)
-            calls.append(
-                PlannedCall(
-                    endpoint.name,
-                    endpoint.method,
-                    (_iso(day),),
-                    calendar_date=day,
-                    window=(day, day),
-                )
-            )
+            calls.append(_day_call(endpoint, day))
+
+    for endpoint in SNAPSHOT_ENDPOINTS:
+        calls.append(
+            PlannedCall(endpoint.name, endpoint.method, (), dict(endpoint.kwargs), spec=endpoint)
+        )
 
     calls.append(
         PlannedCall(
@@ -143,6 +170,59 @@ def plan_backfill(*, start: date, end: date) -> list[PlannedCall]:
             )
         )
     return calls
+
+
+def plan_repair(
+    gaps: Mapping[str, Collection[date]], *, today: date, limit: int, recent_days: int = 30
+) -> list[PlannedCall]:
+    """Calls that would fill known gaps, the most useful first, at most `limit` requests.
+
+    Order is the design: the last month before anything older, then newest first, taking
+    one day of every type before the next day of any. A run that is cut short leaves
+    complete recent days behind rather than a finished history of one metric.
+    """
+    since_recent = today - timedelta(days=recent_days)
+    by_name = {e.name: e for e in (*DAILY_ENDPOINTS, *RANGE_ENDPOINTS)} | HISTORY_RANGE
+    order = {name: index for index, name in enumerate(by_name)}
+
+    ranked: list[tuple[tuple[int, int, int], PlannedCall]] = []
+    for name, days in gaps.items():
+        endpoint = by_name.get(name)
+        if endpoint is None or endpoint.kind is Kind.WEEKLY:
+            continue
+        if endpoint.kind is Kind.RANGE:
+            calls = [
+                call
+                for start, end in _spans(sorted(days))
+                for call in _range_calls(endpoint, start, end)
+            ]
+        else:
+            calls = [_day_call(endpoint, day) for day in days]
+        for call in calls:
+            newest = call.window[1] if call.window else today
+            older = 0 if newest >= since_recent else 1
+            ranked.append(((older, -newest.toordinal(), order[name]), call))
+
+    ranked.sort(key=lambda pair: pair[0])
+    chosen: list[PlannedCall] = []
+    spent = 0
+    for _, call in ranked:
+        if spent + call.cost > limit:
+            break
+        chosen.append(call)
+        spent += call.cost
+    return chosen
+
+
+def _spans(days: list[date], bridge: int = 7) -> list[tuple[date, date]]:
+    """Runs of days, joined across short breaks: one range request covers both sides."""
+    spans: list[tuple[date, date]] = []
+    for day in days:
+        if spans and (day - spans[-1][1]).days <= bridge:
+            spans[-1] = (spans[-1][0], day)
+        else:
+            spans.append((day, day))
+    return spans
 
 
 def describe_plan(calls: list[PlannedCall]) -> str:

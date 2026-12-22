@@ -46,6 +46,11 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
+def include_name(name: str | None, type_: str, parent_names: object) -> bool:
+    """`alembic check` should not propose dropping Alembic's own bookkeeping."""
+    return not (type_ == "table" and name == "alembic_version")
+
+
 def do_run_migrations(connection: Connection) -> None:
     # Before the version table is looked for: it lives in this schema. The
     # search_path is set per transaction so it also applies when Alembic opens
@@ -56,6 +61,7 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        include_name=include_name,
         version_table_schema=SCHEMA,
         compare_type=True,
         compare_server_default=True,

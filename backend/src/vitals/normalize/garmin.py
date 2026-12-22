@@ -26,12 +26,17 @@ from typing import Any
 
 from vitals.normalize import canonical as c
 from vitals.normalize.model import (
+    ActivityParts,
     ActivityRecord,
     Bronze,
     DailyValue,
     Normalized,
+    OneRepMaxRecord,
+    RecordRecord,
     Sample,
+    SetRecord,
     SleepRecord,
+    ZoneRecord,
 )
 
 SOURCE = "garmin"
@@ -859,3 +864,171 @@ def activity(bronze: Bronze) -> Normalized:
             )
         ]
     )
+
+
+# ── strength, zones and records ─────────────────────────────────────────────────
+
+
+def _grams(value: Any) -> float | None:
+    """Kilograms from Garmin's grams. Garmin sends -1 or 0 for "no weight entered"."""
+    grams = _num(value)
+    return None if grams is None or grams <= 0 else round(grams / 1000, 3)
+
+
+@normalizer("activity_exercise_sets")
+def activity_exercise_sets(bronze: Bronze) -> Normalized:
+    """The working sets of a strength session, in order. Rests are left out."""
+    payload = bronze.payload
+    external_id = bronze.entity_key or _first(payload, "activityId")
+    raw_sets = _first(payload, "exerciseSets")
+    if external_id is None or not isinstance(raw_sets, list):
+        return Normalized()
+
+    sets: list[SetRecord] = []
+    for item in raw_sets:
+        if not isinstance(item, dict) or str(item.get("setType", "")).upper() == "REST":
+            continue
+        guesses = item.get("exercises")
+        candidates = (
+            [g for g in guesses if isinstance(g, dict)] if isinstance(guesses, list) else []
+        )
+        # The watch offers several guesses with probabilities; a set corrected by hand
+        # has one. The most probable is the answer either way.
+        best = max(candidates, key=lambda g: _num(g.get("probability")) or 0.0, default={})
+        category = _first(best, "category")
+        sets.append(
+            SetRecord(
+                position=len(sets),
+                category=None if category in (None, "UNKNOWN") else str(category),
+                exercise=str(best["name"]) if best.get("name") else None,
+                reps=_int(_first(item, "repetitionCount", "reps")),
+                weight_kg=_grams(_first(item, "weight")),
+                duration_s=_num(_first(item, "duration")),
+                started_at=_utc(_first(item, "startTime")),
+            )
+        )
+    return Normalized(parts=[ActivityParts(str(external_id), sets=tuple(sets))])
+
+
+@normalizer("activity_hr_zones")
+def activity_hr_zones(bronze: Bronze) -> Normalized:
+    """Seconds per zone, against the zones the watch itself was using."""
+    if bronze.entity_key is None or not isinstance(bronze.payload, list):
+        return Normalized()
+    zones: dict[int, ZoneRecord] = {}
+    for item in bronze.payload:
+        zone = _int(_first(item, "zoneNumber"))
+        seconds = _num(_first(item, "secsInZone"))
+        if zone is not None and seconds is not None:
+            zones[zone] = ZoneRecord(zone, seconds, _num(_first(item, "zoneLowBoundary")))
+    if not zones:
+        return Normalized()
+    return Normalized(parts=[ActivityParts(bronze.entity_key, zones=tuple(zones.values()))])
+
+
+# Record types the library documents. Anything else is kept without a name.
+RECORD_TYPES: dict[int, tuple[str, str]] = {
+    1: ("Fastest 1 km", "s"),
+    2: ("Fastest mile", "s"),
+    3: ("Fastest 5 km", "s"),
+    4: ("Fastest 10 km", "s"),
+    5: ("Fastest half marathon", "s"),
+    6: ("Fastest marathon", "s"),
+    7: ("Longest run", "m"),
+}
+
+
+@normalizer("personal_records")
+def personal_records(bronze: Bronze) -> Normalized:
+    payload = bronze.payload
+    items = payload if isinstance(payload, list) else _first(payload, "personalRecords", "records")
+    if not isinstance(items, list):
+        return Normalized()
+
+    records: list[RecordRecord] = []
+    for item in items:
+        type_id = _int(_first(item, "typeId", "prTypeId"))
+        value = _num(_first(item, "value"))
+        if type_id is None or value is None:
+            continue
+        activity_id = _first(item, "activityId")
+        achieved = _utc(
+            _first(item, "prStartTimeGmt", "activityStartDateTimeInGMT", "prStartTimeGMT")
+        )
+        # An id when Garmin gives one; otherwise what makes a record itself.
+        key = _first(item, "id") or f"{type_id}:{activity_id}:{value}"
+        label, unit = RECORD_TYPES.get(type_id, (None, None))
+        records.append(
+            RecordRecord(
+                external_id=str(key)[:64],
+                type_id=type_id,
+                value=value,
+                label=label,
+                unit=unit,
+                activity_type=_first(item, "activityType"),
+                # Garmin uses 0 for records that belong to a day, like most steps.
+                activity_external_id=str(activity_id) if activity_id else None,
+                achieved_at=achieved,
+            )
+        )
+    return Normalized(records=records)
+
+
+@normalizer("one_rep_max")
+def one_rep_max(bronze: Bronze) -> Normalized:
+    """Garmin's strength estimates. The library documents the address, not the shape,
+
+    so this accepts the plausible spellings and reports itself barren otherwise — which
+    logs the real key names, the way every other endpoint here was settled.
+    """
+    payload = bronze.payload
+    items = payload
+    if isinstance(payload, dict):
+        lists = [v for v in payload.values() if isinstance(v, list) and v]
+        items = lists[0] if len(lists) == 1 else [payload]
+    if not isinstance(items, list):
+        return Normalized()
+
+    found: list[OneRepMaxRecord] = []
+    for item in items:
+        exercise = _first(
+            item, "exerciseType", "exerciseName", "exercise", "subCategory", "category"
+        )
+        weight = _num(_first(item, "oneRepMax", "oneRepMaxWeight", "oneRepMaxValue", "value"))
+        day = _day(_first(item, "calendarDate", "date")) or bronze.calendar_date
+        if not isinstance(exercise, str) or weight is None or day is None:
+            continue
+        # Grams everywhere else, so grams here — unless the number only makes sense as
+        # kilograms. Nobody lifts a tonne, and nobody's best is under a kilogram.
+        if weight > 0:
+            kilos = weight if weight < 1000 else weight / 1000
+            found.append(OneRepMaxRecord(exercise, day, round(kilos, 3)))
+    return Normalized(one_rep_maxes=found)
+
+
+@normalizer("lactate_threshold")
+def lactate_threshold(bronze: Bronze) -> Normalized:
+    """Three series side by side; each item is a period carrying one value."""
+    payload = bronze.payload
+    if not isinstance(payload, dict):
+        return Normalized()
+
+    daily: list[DailyValue] = []
+    series = (
+        ("heart_rate", c.LACTATE_THRESHOLD_HR),
+        ("speed", c.LACTATE_THRESHOLD_SPEED),
+        ("power", c.THRESHOLD_POWER_RUNNING),
+    )
+    for key, metric in series:
+        items = payload.get(key)
+        for item in items if isinstance(items, list) else []:
+            day = _day(_first(item, "from", "calendarDate", "startDate", "updatedDate"))
+            value = _num(_first(item, "value"))
+            if day is None or value is None or value <= 0:
+                continue
+            if metric == c.LACTATE_THRESHOLD_SPEED and value < 1:
+                # Garmin stores this one in tenths. No threshold pace is a kilometre in
+                # over sixteen minutes, so the two readings cannot be confused.
+                value *= 10
+            daily.append(DailyValue(metric=metric, calendar_date=day, value=value))
+    return Normalized(daily=daily)

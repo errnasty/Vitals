@@ -86,6 +86,9 @@ RACE_PREDICTION_5K = "race_prediction_5k"
 RACE_PREDICTION_10K = "race_prediction_10k"
 RACE_PREDICTION_HALF = "race_prediction_half"
 RACE_PREDICTION_MARATHON = "race_prediction_marathon"
+LACTATE_THRESHOLD_HR = "lactate_threshold_hr"
+LACTATE_THRESHOLD_SPEED = "lactate_threshold_speed"
+THRESHOLD_POWER_RUNNING = "threshold_power_running"
 
 # ── Body ────────────────────────────────────────────────────────────────────────
 WEIGHT = "weight"
@@ -151,6 +154,9 @@ REGISTRY: dict[str, MetricDef] = {
         _m(RACE_PREDICTION_10K, "s"),
         _m(RACE_PREDICTION_HALF, "s"),
         _m(RACE_PREDICTION_MARATHON, "s"),
+        _m(LACTATE_THRESHOLD_HR, "bpm"),
+        _m(LACTATE_THRESHOLD_SPEED, "m/s"),
+        _m(THRESHOLD_POWER_RUNNING, "W"),
         _m(WEIGHT, "kg", note="Garmin reports grams"),
         _m(BODY_FAT_PCT, "%"),
         _m(BODY_WATER_PCT, "%"),

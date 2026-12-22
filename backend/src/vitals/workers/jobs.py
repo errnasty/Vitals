@@ -13,13 +13,22 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.ai.brief import generate as write_brief
 from vitals.analytics import recompute as recompute_gold
 from vitals.coach.experiments import evaluate as evaluate_experiment
+from vitals.config import get_settings
+from vitals.db.models import RawPayload
 from vitals.db.session import dispose_engine, get_sessionmaker
-from vitals.ingest.pipeline import NoSuchUser, resolve_user, run_backfill, run_incremental
+from vitals.ingest.pipeline import (
+    NoSuchUser,
+    build_garmin_source,
+    resolve_user,
+    run_backfill,
+    run_incremental,
+)
 from vitals.insights.engine import refresh as refresh_insights
 from vitals.logging import get_logger
 from vitals.normalize import normalize as normalize_silver
@@ -50,7 +59,45 @@ async def run_sync(
             await _refresh_derived(session, source=source, email=email, days=days)
         if outcome.ok:
             await _resume_backfill(session, email=email)
+            await _repair(session, email=email)
         return outcome
+
+
+async def _repair(session: AsyncSession, *, email: str | None) -> None:
+    """Fill holes in what is already held, then rebuild from the oldest day filled.
+
+    Last, and capped, for the same reason the history pull is: it is the least urgent
+    thing a run does. Once history is complete it costs a query and no requests.
+    """
+    from vitals.ingest import backfill
+
+    try:
+        user = await resolve_user(session, email=email)
+    except NoSuchUser:
+        return
+
+    try:
+        source = build_garmin_source(session, user_id=user.id)
+        before = datetime.now(UTC)
+        outcome = await source.repair(max_requests=get_settings().repair_requests_per_run)
+        if not outcome.requests:
+            return
+        log.info(
+            "sync.repaired",
+            status=outcome.status,
+            requests=outcome.requests,
+            stored=outcome.stored,
+            detail=outcome.detail,
+        )
+        if outcome.stored:
+            oldest = await session.scalar(
+                select(func.min(RawPayload.calendar_date)).where(
+                    RawPayload.user_id == user.id, RawPayload.first_seen_at >= before
+                )
+            )
+            await backfill.rebuild(session, user_id=user.id, since=oldest)
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
+        log.error("sync.repair_failed", error=f"{type(exc).__name__}: {exc}")
 
 
 async def _resume_backfill(session: AsyncSession, *, email: str | None) -> None:

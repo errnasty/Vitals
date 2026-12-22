@@ -59,6 +59,7 @@ from vitals.sources.garmin import (
     begin_login,
     finish_login,
 )
+from vitals.sources.healthkit import store as healthkit
 
 log = get_logger(__name__)
 
@@ -134,6 +135,8 @@ class StatusResponse(BaseModel):
     history: BackfillView | None = None
     # Activities this person uploaded themselves. Above zero, Garmin is not missed.
     uploads: int = 0
+    # When Apple Health last sent anything.
+    apple_at: datetime | None = None
 
 
 # ── attempt accounting ──────────────────────────────────────────────────────────
@@ -357,6 +360,7 @@ async def connection_status(user: CurrentUserDep, session: SessionDep) -> Status
     elif state == "needs_reauth":
         trouble = "Garmin rejected the stored tokens, so signing in again is the fix."
 
+    apple = await healthkit.connection(session, user.id)
     return StatusResponse(
         connected=has_tokens,
         state=state,
@@ -368,6 +372,7 @@ async def connection_status(user: CurrentUserDep, session: SessionDep) -> Status
         locked_until=locked,
         history=_backfill_view(await backfill.progress(session, user_id=user.id)),
         uploads=await uploads.held(session, user_id=user.id),
+        apple_at=apple.last_attempt_at if apple is not None else None,
     )
 
 

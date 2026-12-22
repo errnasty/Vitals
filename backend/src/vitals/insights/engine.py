@@ -23,10 +23,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.analytics import canonical as gold
 from vitals.context import store as context_store
-from vitals.db.models import DerivedDaily, Insight, MetricDaily
+from vitals.db.models import DerivedDaily, Insight
 from vitals.insights.analysis import Finding, analyse
 from vitals.logging import get_logger
 from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import daily_series
 
 log = get_logger(__name__)
 
@@ -72,18 +73,10 @@ async def _series(
 ) -> dict[str, dict[date, float]]:
     out: dict[str, dict[date, float]] = {}
 
-    silver_rows = (
-        await session.execute(
-            select(MetricDaily.metric, MetricDaily.calendar_date, MetricDaily.value).where(
-                MetricDaily.user_id == user_id,
-                MetricDaily.metric.in_(SILVER_METRICS),
-                MetricDaily.calendar_date >= start,
-                MetricDaily.calendar_date <= end,
-            )
-        )
-    ).all()
-    for metric, day, value in silver_rows:
-        out.setdefault(metric, {})[day] = value
+    for metric in SILVER_METRICS:
+        points = await daily_series(session, user_id=user_id, metric=metric, start=start, end=end)
+        if points:
+            out[metric] = {point.calendar_date: point.value for point in points}
 
     gold_rows = (
         await session.execute(

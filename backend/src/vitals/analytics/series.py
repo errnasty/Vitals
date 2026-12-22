@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.analytics import canonical as d
 from vitals.db.models import Activity, ActivityDetail, SleepSession, SourceConnection
-from vitals.normalize.resolver import DEFAULT_PREFERENCE, daily_series
+from vitals.normalize.resolver import DEFAULT_PREFERENCE, daily_series, rank
 from vitals.sources.files import SOURCE as FILE_SOURCE
 
 # The longest lookback anything declares. Loading reaches back this far behind the
@@ -271,7 +271,9 @@ async def _load_nights(
             SleepSession.calendar_date >= start,
             SleepSession.calendar_date <= end,
         )
-        .order_by(SleepSession.calendar_date)
+        # One night a day, from whichever source is trusted most.
+        .order_by(SleepSession.calendar_date, rank(SleepSession.source))
+        .distinct(SleepSession.calendar_date)
     )
     rows = (await session.execute(statement)).all()
     return {

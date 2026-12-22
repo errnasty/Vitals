@@ -45,6 +45,7 @@ from vitals.sources.files import PAGE, SOURCE
 from vitals.sources.files.read import Recording, Unreadable, check, read
 from vitals.sources.files.sports import on_foot, settle
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
+from vitals.sources.healthkit import SOURCE as APPLE
 
 log = get_logger(__name__)
 
@@ -65,6 +66,10 @@ class Upload:
     started_at: datetime | None = None
     seconds: float | None = None
     metres: float | None = None
+    # What a phone measured beside a file that holds only the route.
+    avg_hr: float | None = None
+    max_hr: float | None = None
+    calories: float | None = None
 
 
 async def add(
@@ -72,6 +77,8 @@ async def add(
 ) -> tuple[Activity, bool]:
     """Store one activity. Hands back the row, and whether it is new."""
     fmt, blob, found = await asyncio.to_thread(_open, upload)
+    for name in ("avg_hr", "max_hr", "calories"):
+        setattr(found, name, getattr(found, name) or getattr(upload, name))
     held = await _same(session, user_id, found)
     if held is not None:
         return held, False
@@ -220,11 +227,11 @@ async def starts(session: AsyncSession, *, user_id: uuid.UUID) -> list[int]:
 
 
 async def people(session: AsyncSession, *, email: str | None = None) -> list[AppUser]:
-    """Everyone whose figures come at least partly from uploads."""
+    """Everyone whose figures come at least partly from uploads or from Apple Health."""
+    sends = select(SourceConnection.user_id).where(SourceConnection.source.in_((SOURCE, APPLE)))
     statement = (
         select(AppUser)
-        .join(SourceConnection, SourceConnection.user_id == AppUser.id)
-        .where(SourceConnection.source == SOURCE, AppUser.is_active)
+        .where(AppUser.id.in_(sends), AppUser.is_active)
         .order_by(AppUser.created_at, AppUser.id)
     )
     if email is not None:

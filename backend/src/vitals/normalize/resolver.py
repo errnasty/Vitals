@@ -7,8 +7,8 @@ day, so a gap in the preferred source falls through to the next one instead of l
 a hole.
 
 Garmin leads because it is the device actually on the wrist overnight, which is where
-every recovery metric comes from. Apple Health (phase 10) fills the days it wasn't, and
-what was worked out from uploaded files comes last.
+every recovery metric comes from. Apple Health fills the days it wasn't, and what was
+worked out from uploaded files comes last.
 
 This is the only place that ranking lives. Phase 4 asks for a series and gets one
 value per day; it never learns that sources exist.
@@ -17,17 +17,26 @@ value per day; it never learns that sources exist.
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 
 from sqlalchemy import Case, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from vitals.db.models import MetricDaily
+from vitals.normalize import canonical as c
 
 # Most-trusted first.
 DEFAULT_PREFERENCE: tuple[str, ...] = ("garmin", "healthkit", "file")
+
+# Each source measures these its own way, on its own scale. A gap filled from another
+# source would read as a jump in the person, so a series holds one source only.
+ONE_SOURCE_ONLY = frozenset(
+    {c.HRV_OVERNIGHT_AVG, c.HRV_WEEKLY_AVG, c.HRV_LAST_NIGHT_5MIN_HIGH, c.SLEEP_SCORE}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,13 +47,11 @@ class Point:
     source: str
 
 
-def _rank(prefer: Sequence[str]) -> Case[int]:
-    """Order sources by preference; anything unlisted sorts last."""
-    return case(
-        {source: index for index, source in enumerate(prefer)},
-        value=MetricDaily.source,
-        else_=len(prefer),
-    )
+def rank(
+    source: InstrumentedAttribute[str], prefer: Sequence[str] = DEFAULT_PREFERENCE
+) -> Case[int]:
+    """Order a table's sources by preference; anything unlisted sorts last."""
+    return case({name: index for index, name in enumerate(prefer)}, value=source, else_=len(prefer))
 
 
 async def daily_series(
@@ -67,15 +74,20 @@ async def daily_series(
 
     # DISTINCT ON keeps the first row per day under this ORDER BY — which is the
     # preferred source, by construction.
-    statement = statement.order_by(MetricDaily.calendar_date, _rank(prefer)).distinct(
-        MetricDaily.calendar_date
-    )
+    statement = statement.order_by(
+        MetricDaily.calendar_date, rank(MetricDaily.source, prefer)
+    ).distinct(MetricDaily.calendar_date)
 
     rows = (await session.execute(statement)).all()
-    return [
+    points = [
         Point(calendar_date=day, value=value, unit=unit, source=source)
         for day, value, unit, source in rows
     ]
+    if metric in ONE_SOURCE_ONLY and points:
+        # Whichever covers most of the window, so a new watch takes over in time.
+        main, _ = Counter(point.source for point in points).most_common(1)[0]
+        points = [point for point in points if point.source == main]
+    return points
 
 
 async def available_metrics(

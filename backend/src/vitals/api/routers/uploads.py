@@ -30,6 +30,9 @@ class UploadRequest(BaseModel):
     started_at: AwareDatetime | None = None
     seconds: float | None = Field(default=None, gt=0, le=7 * 86400)
     metres: float | None = Field(default=None, ge=0, le=5_000_000)
+    avg_hr: float | None = Field(default=None, ge=20, le=250)
+    max_hr: float | None = Field(default=None, ge=20, le=250)
+    calories: float | None = Field(default=None, ge=0, le=20_000)
 
 
 class UploadResponse(BaseModel):
@@ -71,6 +74,9 @@ async def upload(body: UploadRequest, user: CurrentUserDep, session: SessionDep)
                 started_at=body.started_at,
                 seconds=body.seconds,
                 metres=body.metres,
+                avg_hr=body.avg_hr,
+                max_hr=body.max_hr,
+                calories=body.calories,
             ),
         )
     except Unreadable as exc:

@@ -13,6 +13,7 @@ from vitals import __version__
 from vitals.api.routers import (
     about,
     activity,
+    apple,
     ask,
     auth,
     body,
@@ -110,6 +111,7 @@ def create_app() -> FastAPI:
     app.include_router(body.router)
     app.include_router(activity.router)
     app.include_router(uploads.router)
+    app.include_router(apple.router)
     app.include_router(about.router)
     app.include_router(gym.router)
     app.include_router(internal.router)

@@ -35,6 +35,7 @@ from vitals.api import format as fmt
 from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.db.models import MetricDaily, ScoreContribution, ScorePillar, VitalsScore
 from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import rank
 from vitals.score import curves
 from vitals.score.compose import MIN_TRUSTED_COVERAGE
 from vitals.score.pillars import BY_NAME, PILLARS, Contribution, target_for
@@ -317,7 +318,7 @@ async def _silver(
             MetricDaily.metric == metric,
             MetricDaily.calendar_date <= day,
         )
-        .order_by(MetricDaily.calendar_date.desc())
+        .order_by(MetricDaily.calendar_date.desc(), rank(MetricDaily.source))
         .limit(1)
     )
     return None if row is None else (row.value, row.unit, row.calendar_date)

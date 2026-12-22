@@ -23,9 +23,10 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.analytics import canonical as gold
-from vitals.db.models import Activity, DerivedDaily, MetricDaily, ResponseTrait
+from vitals.db.models import Activity, DerivedDaily, ResponseTrait
 from vitals.logging import get_logger
 from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import daily_series
 from vitals.profile import canonical as traits
 
 log = get_logger(__name__)
@@ -191,16 +192,8 @@ async def _activity_max_hr(
 async def _daily(
     session: AsyncSession, *, user_id: uuid.UUID, metric: str, since: date
 ) -> dict[date, float]:
-    rows = (
-        await session.execute(
-            select(MetricDaily.calendar_date, MetricDaily.value).where(
-                MetricDaily.user_id == user_id,
-                MetricDaily.metric == metric,
-                MetricDaily.calendar_date >= since,
-            )
-        )
-    ).all()
-    return {day: float(value) for day, value in rows}
+    points = await daily_series(session, user_id=user_id, metric=metric, start=since)
+    return {point.calendar_date: float(point.value) for point in points}
 
 
 async def _derived(

@@ -1,9 +1,10 @@
-"""What the app may read when nobody is signed in: the nightly snapshot's two questions.
+"""What the app may do when nobody is signed in: two questions, and one delivery.
 
 Everywhere else the user comes from their own token. At two in the morning there is no
-token, so the app's scheduled job presents a shared key and names the account. It is
-read-only, returns only what the night job needs, and does not exist until
-`VITALS_SERVICE_KEY` is set.
+token, so the app's scheduled job presents a shared key and names the account. A phone
+sending Apple Health has none either: the app checks that person's own key first, then
+passes it on here. Nothing else can be read or written this way, and none of it exists
+until `VITALS_SERVICE_KEY` is set.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 
 from vitals.api.deps import SessionDep, SettingsDep
+from vitals.api.routers.apple import AppleRequest, AppleResponse, take
 from vitals.api.routers.body import (
     ActivitiesResponse,
     StatsResponse,
@@ -66,3 +68,8 @@ async def activities(
     until: Annotated[date | None, Query()] = None,
 ) -> ActivitiesResponse:
     return await activities_between(session, user, *activity_range(day, until, user.timezone))
+
+
+@router.post("/apple-health", response_model=AppleResponse)
+async def apple_health(body: AppleRequest, user: AccountDep, session: SessionDep) -> AppleResponse:
+    return await take(session, user, body)

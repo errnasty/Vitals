@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.ai import brief as ai_brief
@@ -41,6 +41,7 @@ from vitals.db.models import (
     VitalsScore,
 )
 from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import rank
 from vitals.score import verdict
 from vitals.score.pillars import BY_NAME
 from vitals.sources.garmin import SOURCE as GARMIN
@@ -218,10 +219,13 @@ async def _latest(
     session: AsyncSession, user_id: uuid.UUID, metric: str, *, model: Layer
 ) -> tuple[float, str] | None:
     """The most recent value of one metric, with its unit."""
+    newest: list[ColumnElement[Any]] = [model.calendar_date.desc()]
+    if model is MetricDaily:
+        newest.append(rank(MetricDaily.source))
     row: DerivedDaily | MetricDaily | None = await session.scalar(
         select(model)
         .where(model.user_id == user_id, model.metric == metric)
-        .order_by(model.calendar_date.desc())
+        .order_by(*newest)
         .limit(1)
     )
     return None if row is None else (row.value, row.unit)

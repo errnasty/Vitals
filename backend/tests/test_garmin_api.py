@@ -148,6 +148,7 @@ async def test_status_is_disconnected_before_anything_happens(
         "last_success_at": None,
         "locked_until": None,
         "uploads": 0,
+        "apple_at": None,
         # Nothing stored, so signing in is genuinely the next step.
         "needs_login": True,
         "trouble": None,

@@ -43,6 +43,7 @@ from vitals.db.models import (
 from vitals.normalize import canonical as silver
 from vitals.score import verdict
 from vitals.score.pillars import BY_NAME
+from vitals.sources.garmin import SOURCE as GARMIN
 
 router = APIRouter(tags=["dashboard"])
 
@@ -303,7 +304,11 @@ async def _source_connected(session: AsyncSession, user_id: uuid.UUID) -> bool:
     key, and a dashboard that 500s because `VITALS_ENCRYPTION_KEY` is unset would be
     a worse failure than the one it is reporting.
     """
-    row = await session.scalar(select(SourceConnection).where(SourceConnection.user_id == user_id))
+    row = await session.scalar(
+        select(SourceConnection).where(
+            SourceConnection.user_id == user_id, SourceConnection.source == GARMIN
+        )
+    )
     return row is not None and row.status in ("active", "degraded")
 
 

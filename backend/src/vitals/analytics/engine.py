@@ -15,7 +15,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vitals.analytics import body, longevity, recovery, sleep, training
 from vitals.analytics import canonical as d
 from vitals.analytics.model import Derived, Module
-from vitals.analytics.series import MAX_WINDOW_DAYS, Inputs, load_inputs
+from vitals.analytics.series import MAX_WINDOW_DAYS, Inputs, load_diary, load_inputs
 from vitals.analytics.training import CTL_WARMUP_DAYS
 from vitals.db.bulk import chunked
 from vitals.db.models import DerivedDaily, MetricDaily
@@ -87,7 +87,13 @@ async def silver_span(
             )
         )
     ).one()
-    return row[0], row[1]
+    first, last = row[0], row[1]
+    diary = await load_diary(session, user_id=user_id)
+    if diary is None:
+        return first, last
+    # No watch marks the days between uploads, and fitness fades on them all the same.
+    today = datetime.now(UTC).date()
+    return min(first or diary[0], diary[0]), max(last or today, today)
 
 
 async def recompute(

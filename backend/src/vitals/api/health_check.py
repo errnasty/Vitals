@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.db.models import SourceConnection, SyncRun
+from vitals.sources.garmin import SOURCE as GARMIN
 
 # The cron runs every six hours, so a gap of one tick means nothing — Railway skips a
 # tick when the previous run is still going, and that is the design working. Two
@@ -62,7 +63,9 @@ async def check(
     moment = now or datetime.now(UTC)
 
     connection = await session.scalar(
-        select(SourceConnection).where(SourceConnection.user_id == user_id)
+        select(SourceConnection).where(
+            SourceConnection.user_id == user_id, SourceConnection.source == GARMIN
+        )
     )
     if connection is None:
         return SyncHealth(

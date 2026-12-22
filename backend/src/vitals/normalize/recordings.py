@@ -49,7 +49,11 @@ async def rebuild(
     result = RecordingResult()
 
     if force:
-        await session.execute(delete(ActivityDetail).where(ActivityDetail.user_id == user_id))
+        await session.execute(
+            delete(ActivityDetail).where(
+                ActivityDetail.user_id == user_id, ActivityDetail.source == SOURCE
+            )
+        )
         await session.commit()
 
     done = set(

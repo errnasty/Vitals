@@ -28,6 +28,8 @@ from vitals.ingest.coverage import missing_details
 from vitals.logging import get_logger
 from vitals.normalize import trace as recording
 from vitals.normalize.fit import route
+from vitals.sources.files import PAGE as FILE_PAGE
+from vitals.sources.files import SOURCE as FILE_SOURCE
 from vitals.sources.garmin import SOURCE
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
 
@@ -105,6 +107,8 @@ class ActivityResponse(ActivityView):
     note: str | None
     # Garmin has not been asked for all of this activity yet.
     pending: bool
+    # From a file they chose, which they may take back.
+    uploaded: bool
 
 
 class ActivityFetch(BaseModel):
@@ -167,6 +171,22 @@ async def _payloads(session: SessionDep, user: CurrentUserDep, activity_id: str)
         .order_by(RawPayload.last_seen_at)
     )
     return {endpoint: payload for endpoint, payload in rows.all()}
+
+
+async def _file_page(session: SessionDep, row: Activity) -> dict[str, Any]:
+    """What an uploaded file held, as it was reduced on arrival."""
+    page: dict[str, Any] | None = await session.scalar(
+        select(RawPayload.payload)
+        .where(
+            RawPayload.user_id == row.user_id,
+            RawPayload.source == FILE_SOURCE,
+            RawPayload.endpoint == FILE_PAGE,
+            RawPayload.entity_key == row.external_id,
+        )
+        .order_by(RawPayload.last_seen_at.desc())
+        .limit(1)
+    )
+    return page or {}
 
 
 async def _connected(session: SessionDep, user: CurrentUserDep) -> bool:
@@ -377,7 +397,7 @@ async def read_one(
     row = await _mine(session, user, activity_id)
     assert row.started_at is not None  # `_mine` leaves out the undated
     kind = row.activity_type or "other"
-    pages = await _payloads(session, user, activity_id)
+    uploaded = row.source == FILE_SOURCE
     before = list(
         await session.scalars(
             select(Activity)
@@ -416,14 +436,27 @@ async def read_one(
         )
     )
 
-    laps = recording.laps(pages.get("activity_splits"))
-    samples = recording.trace(pages.get("activity_details"))
-    _check_shapes(row, pages, laps, samples)
-    path, _ = route(*recording.track(pages.get("activity_details")))
-    figures = _figures(row, before, recording.cadence(pages.get("activity")))
-    missing = await missing_details(
-        session, user_id=user.id, activity_id=activity_id, kind=row.activity_type
-    )
+    missing = False
+    if uploaded:
+        page = await _file_page(session, row)
+        laps = [recording.Lap(**lap) for lap in page.get("laps", ())]
+        samples = [recording.Sample(**sample) for sample in page.get("samples", ())]
+        turns = page.get("cadence")
+        turnover = (turns, "steps/min" if _on_foot(kind) else "rpm") if turns else None
+        path = None
+    else:
+        pages = await _payloads(session, user, activity_id)
+        laps = recording.laps(pages.get("activity_splits"))
+        samples = recording.trace(pages.get("activity_details"))
+        _check_shapes(row, pages, laps, samples)
+        path, _ = route(*recording.track(pages.get("activity_details")))
+        turnover = recording.cadence(pages.get("activity"))
+        missing = bool(
+            await missing_details(
+                session, user_id=user.id, activity_id=activity_id, kind=row.activity_type
+            )
+        ) and await _connected(session, user)
+    figures = _figures(row, before, turnover)
     return ActivityResponse(
         **activity_view(row, user.timezone).model_dump(),
         type_label=type_label(kind),
@@ -437,7 +470,8 @@ async def read_one(
         traces=_traces(samples, kind),
         route=path or (detail.route_path if detail else None),
         note=_note(detail, row),
-        pending=bool(missing) and await _connected(session, user),
+        pending=missing,
+        uploaded=uploaded,
     )
 
 
@@ -478,6 +512,8 @@ async def fetch(
 
     row = await _mine(session, user, activity_id)
     assert row.started_at is not None
+    if row.source != SOURCE:
+        return ActivityFetch(state="nothing")
     user_id, timezone, kind = user.id, user.timezone, row.activity_type
     day = clock.day_of(row.started_at, "UTC")
     if not await missing_details(session, user_id=user_id, activity_id=activity_id, kind=kind):

@@ -7,7 +7,8 @@ day, so a gap in the preferred source falls through to the next one instead of l
 a hole.
 
 Garmin leads because it is the device actually on the wrist overnight, which is where
-every recovery metric comes from. Apple Health (phase 10) fills the days it wasn't.
+every recovery metric comes from. Apple Health (phase 10) fills the days it wasn't, and
+what was worked out from uploaded files comes last.
 
 This is the only place that ranking lives. Phase 4 asks for a series and gets one
 value per day; it never learns that sources exist.
@@ -26,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vitals.db.models import MetricDaily
 
 # Most-trusted first.
-DEFAULT_PREFERENCE: tuple[str, ...] = ("garmin", "healthkit")
+DEFAULT_PREFERENCE: tuple[str, ...] = ("garmin", "healthkit", "file")
 
 
 @dataclass(frozen=True, slots=True)

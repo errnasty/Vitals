@@ -50,6 +50,8 @@ WEAR_EVIDENCE = (silver.STEPS, silver.RESTING_HR, silver.SLEEP_DURATION)
 
 
 def was_tracked(inputs: Inputs, day: date) -> bool:
+    if inputs.diary is not None and inputs.diary[0] <= day <= inputs.diary[1]:
+        return True
     return any(inputs.get(metric).at(day) is not None for metric in WEAR_EVIDENCE)
 
 

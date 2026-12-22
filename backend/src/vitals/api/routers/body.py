@@ -95,7 +95,7 @@ async def stats(
     return await stats_for(session, user, day)
 
 
-def _strength_parts(inputs: Inputs, day: date) -> list[PartView]:
+def strength_parts(inputs: Inputs, day: date) -> list[PartView]:
     stat = inputs.strength(day)
     parts = [
         PartView(
@@ -118,7 +118,7 @@ def _strength_parts(inputs: Inputs, day: date) -> list[PartView]:
     return parts
 
 
-def _stamina_parts(inputs: Inputs, day: date) -> list[PartView]:
+def stamina_parts(inputs: Inputs, day: date) -> list[PartView]:
     stat = inputs.stamina(day)
     out: list[PartView] = []
     if "vo2max" in stat.parts:
@@ -181,7 +181,7 @@ async def stat_detail(
         as_of=day,
         stat=stat_view(evaluate(day)),
         previous=round(before.value) if before.trusted and before.value is not None else None,
-        parts=(_strength_parts if name == "strength" else _stamina_parts)(inputs, day),
+        parts=(strength_parts if name == "strength" else stamina_parts)(inputs, day),
         history=history,
     )
 

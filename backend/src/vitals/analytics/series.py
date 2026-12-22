@@ -15,17 +15,19 @@ because the 42 days behind it came too.
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.analytics import canonical as d
-from vitals.db.models import Activity, ActivityDetail, SleepSession
+from vitals.db.models import Activity, ActivityDetail, SleepSession, SourceConnection
 from vitals.normalize.resolver import DEFAULT_PREFERENCE, daily_series
+from vitals.sources.files import SOURCE as FILE_SOURCE
 
 # The longest lookback anything declares. Loading reaches back this far behind the
 # window being computed so the first day of that window is as correct as the last.
@@ -122,6 +124,9 @@ class Inputs:
     # What the FIT files added, by day. Empty for anyone whose recordings have not
     # been downloaded yet, which is why nothing downstream may require it.
     recordings: dict[date, DayRecording] = field(default_factory=dict)
+    # The days someone who uploads their activities has spoken for. Inside it, a day
+    # with nothing on it is a rest day, though no watch was there to say so.
+    diary: tuple[date, date] | None = None
 
     def get(self, metric: str) -> Series:
         return self.series[metric]
@@ -176,6 +181,7 @@ async def load_inputs(
     nights = await _load_nights(session, user_id=user_id, start=history_start, end=end)
     load, counts = await _load_activity_load(session, user_id=user_id, start=history_start, end=end)
     recordings = await _load_recordings(session, user_id=user_id, start=history_start, end=end)
+    diary = await load_diary(session, user_id=user_id)
 
     return Inputs(
         start=start,
@@ -185,7 +191,25 @@ async def load_inputs(
         activity_load=load,
         activity_count=counts,
         recordings=recordings,
+        diary=diary,
     )
+
+
+async def load_diary(session: AsyncSession, *, user_id: uuid.UUID) -> tuple[date, date] | None:
+    """From the first uploaded activity to the day of the last upload."""
+    first, last = (
+        await session.execute(
+            select(func.min(Activity.started_at), SourceConnection.last_attempt_at)
+            .join(
+                SourceConnection,
+                (SourceConnection.user_id == Activity.user_id)
+                & (SourceConnection.source == Activity.source),
+            )
+            .where(Activity.user_id == user_id, Activity.source == FILE_SOURCE)
+            .group_by(SourceConnection.last_attempt_at)
+        )
+    ).one_or_none() or (None, None)
+    return (first.date(), last.date()) if first and last else None
 
 
 async def _load_recordings(
@@ -314,12 +338,12 @@ def trimp(
     Returns None rather than a zero when either input is missing, so a session with no
     heart rate is absent from the load series instead of being counted as an easy one.
     """
-    import math
-
     if duration_s is None or avg_hr is None or max_hr <= resting_hr:
         return None
     reserve = (avg_hr - resting_hr) / (max_hr - resting_hr)
-    if reserve <= 0:
-        return None
-    minutes = duration_s / 60.0
-    return minutes * reserve * 0.64 * math.exp(TRIMP_EXPONENT * reserve)
+    return load_of(duration_s / 60.0, reserve) if reserve > 0 else None
+
+
+def load_of(minutes: float, effort: float) -> float:
+    """Banister's weighting of time by effort, from 0 at rest to 1 at the limit."""
+    return minutes * effort * 0.64 * math.exp(TRIMP_EXPONENT * effort)

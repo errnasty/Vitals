@@ -47,6 +47,7 @@ from vitals.ingest import backfill
 from vitals.ingest.pipeline import connection_for
 from vitals.logging import get_logger
 from vitals.security.vault import CredentialVault, VaultUnavailable, build_vault
+from vitals.sources.files import store as uploads
 from vitals.sources.garmin import (
     SOURCE,
     GarminClient,
@@ -131,6 +132,8 @@ class StatusResponse(BaseModel):
     last_success_at: datetime | None = None
     locked_until: datetime | None = None
     history: BackfillView | None = None
+    # Activities this person uploaded themselves. Above zero, Garmin is not missed.
+    uploads: int = 0
 
 
 # ── attempt accounting ──────────────────────────────────────────────────────────
@@ -364,6 +367,7 @@ async def connection_status(user: CurrentUserDep, session: SessionDep) -> Status
         last_success_at=connection.last_success_at if connection is not None else None,
         locked_until=locked,
         history=_backfill_view(await backfill.progress(session, user_id=user.id)),
+        uploads=await uploads.held(session, user_id=user.id),
     )
 
 

@@ -118,7 +118,7 @@ def test_a_race_goal_moves_stamina_but_not_its_coverage() -> None:
 def test_thin_stamina_says_how_far_along_it_is() -> None:
     stat = _stamina(vo2max_weeks=4, fitness_coverage=4 / 6)
     assert (stat.trusted, stat.progress) == (False, "4 of 6 weeks")
-    assert _stamina(vo2max=None, vo2max_weeks=0).progress == "a VO₂max reading"
+    assert _stamina(vo2max=None, vo2max_weeks=0).progress == "a run of 10 minutes"
     assert _stamina(vo2max=None, vo2max_weeks=0, fitness=None).value is None
 
 

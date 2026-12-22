@@ -40,6 +40,8 @@ from vitals.normalize.recordings import rebuild as rebuild_recordings
 from vitals.profile.fit import refresh as fit_profile
 from vitals.score import score as score_day
 from vitals.sources.base import DEGRADED, FAILED, PARTIAL, SUCCESS, SyncOutcome
+from vitals.sources.files import store as uploads
+from vitals.sources.files.rebuild import rebuild as rebuild_uploads
 
 log = get_logger(__name__)
 
@@ -79,6 +81,7 @@ async def run_sync(
             await _resume_backfill(session, user_id=user_id, share=share)
             await _repair(session, user_id=user_id, share=share)
 
+    await _refresh_uploads(email=email)
     return _combine(list(outcomes.values()))
 
 
@@ -98,6 +101,20 @@ async def _sync_one(user_id: uuid.UUID, *, days: int, normalize: bool) -> SyncOu
         return SyncOutcome(status=FAILED, detail=f"{type(exc).__name__}: {exc}")
     log.info("sync.user_finished", user_id=str(user_id), status=outcome.status)
     return outcome
+
+
+async def _refresh_uploads(*, email: str | None) -> None:
+    """Move fitness on a day for people who upload, whether or not they have a watch too."""
+    async with get_sessionmaker()() as session:
+        users = [user.id for user in await uploads.people(session, email=email)]
+    for user_id in users:
+        try:
+            async with get_sessionmaker()() as session:
+                await rebuild_uploads(session, user_id=user_id)
+        except Exception as exc:  # noqa: BLE001 - one account's bug is not everyone's outage
+            log.error(
+                "sync.uploads_failed", user_id=str(user_id), error=f"{type(exc).__name__}: {exc}"
+            )
 
 
 def _combine(outcomes: list[SyncOutcome]) -> SyncOutcome:

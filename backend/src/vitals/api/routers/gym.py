@@ -25,6 +25,7 @@ from vitals.db.models.gym import FROM_PERSON
 from vitals.gym import catalogue
 from vitals.gym import log as gym
 from vitals.logging import get_logger
+from vitals.sources.files import SOURCE as FILE_SOURCE
 from vitals.sources.garmin import SOURCE
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
 from vitals.stats.compute import MAX_REPS, one_rep_max
@@ -140,7 +141,8 @@ def _view(workout: GymWorkout) -> WorkoutView:
         name=workout.name or "Workout",
         started_at=workout.started_at,
         minutes=round(workout.duration_s / 60) if workout.duration_s else None,
-        from_garmin=workout.activity_external_id is not None,
+        from_garmin=workout.activity_external_id is not None
+        and not workout.activity_external_id.startswith(FILE_SOURCE),
         reviewed=workout.reviewed,
         sets=[_set_view(row) for row in workout.sets],
         volume_kg=_volume(workout.sets),

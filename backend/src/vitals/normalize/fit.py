@@ -26,6 +26,7 @@ from __future__ import annotations
 import io
 import math
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -120,7 +121,7 @@ def unzip(blob: bytes) -> bytes:
     return blob
 
 
-def _value(message: fitdecode.FitDataMessage, *names: str) -> float | None:
+def value(message: fitdecode.FitDataMessage, *names: str) -> float | None:
     """The first of several field names that carries a usable number.
 
     The aliases are not defensive padding. A device that records altitude with a
@@ -138,35 +139,45 @@ def _value(message: fitdecode.FitDataMessage, *names: str) -> float | None:
     return None
 
 
-def decode(blob: bytes) -> Streams:
-    """Walk the file once, keeping only the `record` messages."""
-    streams = Streams()
+def messages(blob: bytes) -> Iterator[fitdecode.FitDataMessage]:
+    """Every data message in the file, in order."""
     try:
         with fitdecode.FitReader(io.BytesIO(unzip(blob))) as reader:
             for frame in reader:
-                if not isinstance(frame, fitdecode.FitDataMessage) or frame.name != "record":
-                    continue
-                stamp = frame.get_value("timestamp") if frame.has_field("timestamp") else None
-                if not isinstance(stamp, datetime):
-                    continue
-
-                streams.timestamps.append(stamp)
-                streams.heart_rate.append(_value(frame, "heart_rate"))
-                streams.power.append(_value(frame, "power"))
-                streams.cadence.append(_value(frame, "cadence"))
-                streams.speed.append(_value(frame, "enhanced_speed", "speed"))
-                streams.altitude.append(_value(frame, "enhanced_altitude", "altitude"))
-                streams.distance.append(_value(frame, "distance"))
-
-                lat = _value(frame, "position_lat")
-                lon = _value(frame, "position_long")
-                streams.latitude.append(None if lat is None else lat * SEMICIRCLE_DEGREES)
-                streams.longitude.append(None if lon is None else lon * SEMICIRCLE_DEGREES)
+                if isinstance(frame, fitdecode.FitDataMessage):
+                    yield frame
     except UnreadableFit:
         raise
     except Exception as exc:  # noqa: BLE001 - any malformed file, reported as one thing
         raise UnreadableFit(f"{type(exc).__name__}: {exc}") from exc
 
+
+def add_record(streams: Streams, frame: fitdecode.FitDataMessage) -> None:
+    """One `record` message, a reading in every channel."""
+    stamp = frame.get_value("timestamp") if frame.has_field("timestamp") else None
+    if not isinstance(stamp, datetime):
+        return
+
+    streams.timestamps.append(stamp)
+    streams.heart_rate.append(value(frame, "heart_rate"))
+    streams.power.append(value(frame, "power"))
+    streams.cadence.append(value(frame, "cadence"))
+    streams.speed.append(value(frame, "enhanced_speed", "speed"))
+    streams.altitude.append(value(frame, "enhanced_altitude", "altitude"))
+    streams.distance.append(value(frame, "distance"))
+
+    lat = value(frame, "position_lat")
+    lon = value(frame, "position_long")
+    streams.latitude.append(None if lat is None else lat * SEMICIRCLE_DEGREES)
+    streams.longitude.append(None if lon is None else lon * SEMICIRCLE_DEGREES)
+
+
+def decode(blob: bytes) -> Streams:
+    """Walk the file once, keeping only the `record` messages."""
+    streams = Streams()
+    for frame in messages(blob):
+        if frame.name == "record":
+            add_record(streams, frame)
     return streams
 
 

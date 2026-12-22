@@ -9,6 +9,7 @@ shape this does not know gives back nothing, and the caller says so in the log.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -95,15 +96,22 @@ def trace(payload: Any, *, points: int = TRACE_POINTS) -> list[Sample]:
         index = where[channel]
         return _num(row[index]) if index is not None and 0 <= index < len(row) else None
 
-    size = max(1.0, len(rows) / points)
+    channels = [field.name for field in fields(Sample)]
+    return thin([Sample(**{c: read(row, c) for c in channels}) for row in rows], points=points)
+
+
+def thin(readings: Sequence[Sample], *, points: int = TRACE_POINTS) -> list[Sample]:
+    """At most `points` samples, each the mean of the readings it stands for."""
+    channels = [field.name for field in fields(Sample)]
+    size = max(1.0, len(readings) / points)
     samples: list[Sample] = []
     start = 0
-    while start < len(rows):
+    while start < len(readings):
         end = max(start + 1, round((len(samples) + 1) * size))
-        bucket = rows[start:end]
+        bucket = readings[start:end]
         means: dict[str, float | None] = {}
-        for channel in (field.name for field in fields(Sample)):
-            values = [v for row in bucket if (v := read(row, channel)) is not None]
+        for channel in channels:
+            values = [v for reading in bucket if (v := getattr(reading, channel)) is not None]
             means[channel] = sum(values) / len(values) if values else None
         samples.append(Sample(**means))
         start = end

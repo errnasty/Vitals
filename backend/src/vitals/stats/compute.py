@@ -190,7 +190,7 @@ def stamina(
     progress = None
     if coverage < TRUSTED_AT:
         progress = (
-            "a VO₂max reading"
+            "a run of 10 minutes"
             if vo2max is None
             else f"{min(int(coverage * WEEKS_NEEDED), WEEKS_NEEDED - 1)} of {WEEKS_NEEDED} weeks"
         )

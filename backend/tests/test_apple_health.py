@@ -113,6 +113,8 @@ async def test_a_day_that_grows_is_replaced_and_worked_out_again(
     async with client() as http:
         await _send(http, {"days": [_day(TODAY, steps=400), _day(TODAY, steps=900)]})
         assert (await _send(http, {"days": [_day(TODAY, steps=5000)]}))["changed"]
+        # An hour's steps sent alone are part of the day, not all of it.
+        assert not (await _send(http, {"days": [_day(TODAY, steps=300)]}))["changed"]
         # Later parts of a big export wait for the last one.
         old = TODAY - timedelta(days=30)
         await _send(http, {"nights": [_night(old)], "finish": False})

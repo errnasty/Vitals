@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,7 +97,14 @@ async def save(
             metrics.on_conflict_do_update(
                 constraint="uq_metric_daily_point",
                 set_={"value": metrics.excluded.value, "computed_at": func.now()},
-                where=MetricDaily.value.is_distinct_from(metrics.excluded.value),
+                # A day's steps only grow: a smaller count is part of a day, sent alone.
+                where=and_(
+                    MetricDaily.value.is_distinct_from(metrics.excluded.value),
+                    or_(
+                        MetricDaily.metric != silver.STEPS,
+                        metrics.excluded.value > MetricDaily.value,
+                    ),
+                ),
             ).returning(MetricDaily.calendar_date)
         )
 

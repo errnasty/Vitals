@@ -394,6 +394,45 @@ async def test_activities_fall_on_the_day_where_you_are(
     assert empty == [] and long.status_code == 422 and bad.status_code == 422
 
 
+async def test_the_activity_log_pages_through_every_type(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    now = datetime.now(UTC)
+    kinds = ["running", "strength_training", "running", None, "running"]
+    pg_session.add_all(
+        Activity(
+            user_id=USER_ID,
+            source="garmin",
+            external_id=str(i),
+            activity_type=kind,
+            started_at=now - timedelta(days=200 * i),
+            duration_s=1800,
+        )
+        for i, kind in enumerate(kinds)
+    )
+    pg_session.add(
+        Activity(user_id=OTHER_ID, source="garmin", external_id="x", activity_type="yoga")
+    )
+    await pg_session.commit()
+    async with client() as http:
+        first = (await http.get("/activities/log?limit=3", headers=ME)).json()
+        at = first["activities"][-1]["started_at"]
+        rest = (
+            await http.get("/activities/log", params={"limit": 3, "before": at}, headers=ME)
+        ).json()
+        runs = (await http.get("/activities/log?type=running", headers=ME)).json()
+        none = (await http.get("/activities/log", headers=OTHER)).json()
+    assert [a["id"] for a in first["activities"]] == ["0", "1", "2"] and first["more"]
+    assert [a["id"] for a in rest["activities"]] == ["3", "4"] and not rest["more"]
+    assert [a["id"] for a in runs["activities"]] == ["0", "2", "4"]
+    assert [(t["label"], t["count"]) for t in runs["types"]] == [
+        ("Running", 3),
+        ("Other", 1),
+        ("Strength training", 1),
+    ]
+    assert none["activities"] == [] and none["types"] == []
+
+
 async def test_strength_time_is_the_session_not_the_gps(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:

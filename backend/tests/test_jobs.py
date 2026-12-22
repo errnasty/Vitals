@@ -15,7 +15,14 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vitals.db.models import GARMIN_TOKENS, AppUser, Credential, MetricDaily, SourceConnection
+from vitals.db.models import (
+    GARMIN_TOKENS,
+    AppUser,
+    Credential,
+    GymWorkout,
+    MetricDaily,
+    SourceConnection,
+)
 from vitals.ingest.pipeline import NoSuchUser
 from vitals.ingest.raw_store import RawRecord, RawStore
 from vitals.normalize import canonical as c
@@ -249,3 +256,54 @@ async def test_every_connected_account_is_synced_spaced_apart(
     assert outcome.status == FAILED and "boom" in (outcome.detail or "")
     assert (outcome.requests, outcome.stored) == (20, 2)
     assert {u for u, _ in slow} == {ids[0], ids[2]} and {s for _, s in slow} == {3}
+
+
+async def test_a_rebuild_turns_old_strength_sessions_into_workouts(
+    pg_session: AsyncSession, pg_user: AppUser, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a fixed normalizer needs: history far outside the sync's window, read again."""
+    _wire(monkeypatch, pg_session, SyncOutcome(status=SUCCESS))
+    started = datetime.now(UTC).replace(microsecond=0) - timedelta(days=90)
+    await RawStore(pg_session, user_id=pg_user.id, source="garmin").store(
+        [
+            RawRecord(
+                "activity",
+                {
+                    "activityId": 55,
+                    "activityName": "Push day",
+                    "activityTypeDTO": {"typeKey": "strength_training"},
+                    "summaryDTO": {
+                        "startTimeGMT": started.strftime("%Y-%m-%dT%H:%M:%S.0"),
+                        "duration": 3000.0,
+                        "averageHR": 118.0,
+                    },
+                },
+                calendar_date=started.date(),
+                entity_key="55",
+            ),
+            RawRecord(
+                "activity_exercise_sets",
+                {
+                    "activityId": 55,
+                    "exerciseSets": [
+                        {
+                            "exercises": [{"category": "BENCH_PRESS", "probability": 90.0}],
+                            "repetitionCount": 5,
+                            "weight": 60000.0,
+                            "setType": "ACTIVE",
+                        }
+                    ],
+                },
+                calendar_date=started.date(),
+                entity_key="55",
+            ),
+        ]
+    )
+
+    for _ in range(2):  # running it again changes nothing
+        held = await jobs.rebuild_all()
+        assert held == [jobs.Held(workouts=1, activities=[("strength_training", 1)])]
+
+    workout = await pg_session.scalar(select(GymWorkout))
+    assert workout is not None and workout.started_at == started
+    assert [(s.category, s.reps, s.weight_kg) for s in workout.sets] == [("BENCH_PRESS", 5, 60.0)]

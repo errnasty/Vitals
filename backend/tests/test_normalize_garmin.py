@@ -209,27 +209,44 @@ PAYLOADS: dict[str, object] = {
         "muscleMass": 55400,
         "bmi": 22.6,
     },
+    "activities": {
+        "activityId": 7,
+        "activityName": "Push day",
+        "activityType": {"typeId": 13, "typeKey": "strength_training"},
+        "startTimeGMT": "2026-08-21 06:00:00",
+        "duration": 3000.0,
+        "averageHR": 118.0,
+        "normPower": 90.0,
+        "totalSets": 14,
+        "totalReps": 120,
+    },
+    # The page for one activity. The list is flat; this is not.
     "activity": {
         "activityId": 987654321,
         "activityName": "Morning Run",
-        "activityType": {"typeId": 1, "typeKey": "running"},
-        "startTimeGMT": "2026-08-21 06:00:00",
-        "duration": 3120.0,
-        "movingDuration": 3050.0,
-        "distance": 10200.0,
-        "elevationGain": 88.0,
-        "elevationLoss": 91.0,
-        "averageSpeed": 3.27,
-        "maxSpeed": 4.4,
-        "calories": 740.0,
-        "averageHR": 152.0,
-        "maxHR": 176.0,
-        "avgPower": 268.0,
-        "maxPower": 410.0,
-        "normPower": 274.0,
-        "aerobicTrainingEffect": 3.4,
-        "anaerobicTrainingEffect": 1.1,
-        "activityTrainingLoad": 142.0,
+        "activityTypeDTO": {"typeId": 1, "typeKey": "running", "parentTypeId": 17},
+        "eventTypeDTO": {"typeId": 9, "typeKey": "uncategorized"},
+        "metadataDTO": {"hasPolyline": True},
+        "summaryDTO": {
+            "startTimeLocal": "2026-08-21T14:00:00.0",
+            "startTimeGMT": "2026-08-21T06:00:00.0",
+            "duration": 3120.0,
+            "movingDuration": 3050.0,
+            "distance": 10200.0,
+            "elevationGain": 88.0,
+            "elevationLoss": 91.0,
+            "averageSpeed": 3.27,
+            "maxSpeed": 4.4,
+            "calories": 740.0,
+            "averageHR": 152.0,
+            "maxHR": 176.0,
+            "averagePower": 268.0,
+            "maxPower": 410.0,
+            "normalizedPower": 274.0,
+            "trainingEffect": 3.4,
+            "anaerobicTrainingEffect": 1.1,
+            "activityTrainingLoad": 142.0,
+        },
     },
 }
 
@@ -380,6 +397,24 @@ def test_activity_maps_the_summary_and_keeps_the_provider_id() -> None:
     assert record.distance_m == 10200.0
     assert record.started_at == datetime(2026, 8, 21, 6, 0, tzinfo=UTC)
     assert record.aerobic_training_effect == 3.4
+    assert (record.avg_hr, record.max_hr) == (152.0, 176.0)
+    assert (record.avg_power, record.normalized_power) == (268.0, 274.0)
+
+
+def test_the_activity_list_is_read_as_well_as_each_page() -> None:
+    record = _run("activities").activities[0]
+
+    assert (record.external_id, record.activity_type) == ("7", "strength_training")
+    assert record.started_at == datetime(2026, 8, 21, 6, 0, tzinfo=UTC)
+    assert (record.avg_hr, record.normalized_power) == (118.0, 90.0)
+    assert (record.total_sets, record.total_reps) == (14, 120)
+
+
+@pytest.mark.parametrize("endpoint", ["activity", "activities"])
+def test_an_activity_with_neither_type_nor_time_is_reported_not_stored(endpoint: str) -> None:
+    """Every activity was stored without either for months, and nothing said so."""
+    payload = {"activityId": 7, "activityName": "?"}
+    assert not NORMALIZERS[endpoint].fn(Bronze(endpoint=endpoint, payload=payload))
 
 
 def test_max_metrics_splits_running_from_cycling_vo2max() -> None:

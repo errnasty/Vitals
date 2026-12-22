@@ -625,6 +625,45 @@ def normalize(
 
 
 @app.command()
+def rebuild(
+    since: str | None = typer.Option(None, "--since", help="First day to rebuild, YYYY-MM-DD"),
+    email: str | None = typer.Option(None, "--email", help="Only this account"),
+) -> None:
+    """Read everything held again and rebuild every layer above it. Asks Garmin nothing.
+
+    For after fixing a normalizer: the sync only re-reads the last few days, so history
+    keeps the old mistake until this runs. Covers every connected account.
+    """
+    configure_logging()
+    try:
+        start = date.fromisoformat(since) if since else None
+    except ValueError as exc:
+        typer.secho(f"bad date: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from exc
+
+    from vitals.ingest.pipeline import NoSuchUser
+    from vitals.workers.jobs import rebuild_all, shutdown
+
+    async def _run() -> Any:
+        try:
+            return await rebuild_all(since=start, email=email)
+        except NoSuchUser as exc:
+            return exc
+        finally:
+            await shutdown()
+
+    result = asyncio.run(_run())
+    if isinstance(result, NoSuchUser):
+        typer.secho(f"nothing to rebuild: {result}", fg=typer.colors.YELLOW)
+        raise typer.Exit(0)
+    for number, held in enumerate(result, start=1):
+        kinds = ", ".join(f"{kind or 'no type'} {count}" for kind, count in held.activities)
+        typer.echo(
+            f"account {number}: {held.workouts} gym workout(s); activities: {kinds or 'none'}"
+        )
+
+
+@app.command()
 def recordings(
     rebuild_all: bool = typer.Option(
         False, "--rebuild", help="Re-decode every stored file, not only the new ones"

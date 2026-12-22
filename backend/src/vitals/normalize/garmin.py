@@ -820,50 +820,65 @@ def body_composition(bronze: Bronze) -> Normalized:
 # ── activities ──────────────────────────────────────────────────────────────────
 
 
+def _activity(item: Any, external_id: Any = None) -> ActivityRecord | None:
+    """One activity, from either place Garmin describes it.
+
+    The page for one activity keeps the numbers under `summaryDTO` and the type under
+    `activityTypeDTO`. The list has the same facts flat, some under other names.
+    """
+    if not isinstance(item, dict):
+        return None
+    summary = item.get("summaryDTO")
+    payload = {**item, **(summary if isinstance(summary, dict) else {})}
+
+    external_id = external_id or _first(payload, "activityId")
+    type_key = _first(_first(payload, "activityTypeDTO", "activityType"), "typeKey")
+    started_at = _utc(_first(payload, "startTimeGMT"))
+    if external_id is None or (type_key is None and started_at is None):
+        # Neither what nor when: the shape has changed. Producing nothing makes the
+        # runner say so, where a row of nulls looked like a success for months.
+        return None
+
+    return ActivityRecord(
+        external_id=str(external_id),
+        name=_first(payload, "activityName"),
+        activity_type=type_key,
+        started_at=started_at,
+        duration_s=_num(_first(payload, "duration")),
+        moving_duration_s=_num(_first(payload, "movingDuration")),
+        distance_m=_num(_first(payload, "distance")),
+        elevation_gain_m=_num(_first(payload, "elevationGain")),
+        elevation_loss_m=_num(_first(payload, "elevationLoss")),
+        avg_speed_mps=_num(_first(payload, "averageSpeed")),
+        max_speed_mps=_num(_first(payload, "maxSpeed")),
+        calories=_num(_first(payload, "calories")),
+        avg_hr=_num(_first(payload, "averageHR")),
+        max_hr=_num(_first(payload, "maxHR")),
+        avg_power=_num(_first(payload, "averagePower", "avgPower")),
+        max_power=_num(_first(payload, "maxPower")),
+        normalized_power=_num(_first(payload, "normalizedPower", "normPower")),
+        aerobic_training_effect=_num(_first(payload, "trainingEffect", "aerobicTrainingEffect")),
+        anaerobic_training_effect=_num(_first(payload, "anaerobicTrainingEffect")),
+        training_load=_num(_first(payload, "activityTrainingLoad")),
+        total_sets=_int(_first(payload, "totalSets", "activeSets")),
+        total_reps=_int(_first(payload, "totalExerciseReps", "totalReps")),
+        total_volume_kg=_num(_first(payload, "totalVolume")),
+    )
+
+
 @normalizer("activity")
 def activity(bronze: Bronze) -> Normalized:
-    payload = bronze.payload
-    if not isinstance(payload, dict):
-        return Normalized()
+    record = _activity(bronze.payload, bronze.entity_key)
+    return Normalized(activities=[record] if record else [])
 
-    external_id = bronze.entity_key or _first(payload, "activityId")
-    if external_id is None:
-        return Normalized()
 
-    type_key = None
-    activity_type = _first(payload, "activityType")
-    if isinstance(activity_type, dict):
-        type_key = _first(activity_type, "typeKey")
-
-    return Normalized(
-        activities=[
-            ActivityRecord(
-                external_id=str(external_id),
-                name=_first(payload, "activityName"),
-                activity_type=type_key,
-                started_at=_utc(_first(payload, "startTimeGMT")),
-                duration_s=_num(_first(payload, "duration")),
-                moving_duration_s=_num(_first(payload, "movingDuration")),
-                distance_m=_num(_first(payload, "distance")),
-                elevation_gain_m=_num(_first(payload, "elevationGain")),
-                elevation_loss_m=_num(_first(payload, "elevationLoss")),
-                avg_speed_mps=_num(_first(payload, "averageSpeed")),
-                max_speed_mps=_num(_first(payload, "maxSpeed")),
-                calories=_num(_first(payload, "calories")),
-                avg_hr=_num(_first(payload, "averageHR")),
-                max_hr=_num(_first(payload, "maxHR")),
-                avg_power=_num(_first(payload, "avgPower")),
-                max_power=_num(_first(payload, "maxPower")),
-                normalized_power=_num(_first(payload, "normPower")),
-                aerobic_training_effect=_num(_first(payload, "aerobicTrainingEffect")),
-                anaerobic_training_effect=_num(_first(payload, "anaerobicTrainingEffect")),
-                training_load=_num(_first(payload, "activityTrainingLoad")),
-                total_sets=_int(_first(payload, "totalSets")),
-                total_reps=_int(_first(payload, "totalReps")),
-                total_volume_kg=_num(_first(payload, "totalVolume")),
-            )
-        ]
-    )
+# The last word, because it is asked for again on every sync: an activity renamed or
+# given another type in Garmin Connect changes here, while its page is fetched once.
+# It also means an activity whose page never arrived is still there.
+@normalizer("activities", priority=30)
+def activities(bronze: Bronze) -> Normalized:
+    items = bronze.payload if isinstance(bronze.payload, list) else [bronze.payload]
+    return Normalized(activities=[record for item in items if (record := _activity(item))])
 
 
 # ── strength, zones and records ─────────────────────────────────────────────────

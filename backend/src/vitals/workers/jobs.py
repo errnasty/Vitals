@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import func, select
@@ -23,7 +24,7 @@ from vitals.ai.brief import generate as write_brief
 from vitals.analytics import recompute as recompute_gold
 from vitals.coach.experiments import evaluate as evaluate_experiment
 from vitals.config import get_settings
-from vitals.db.models import AppUser, RawPayload
+from vitals.db.models import Activity, AppUser, GymWorkout, RawPayload
 from vitals.db.session import dispose_engine, get_sessionmaker
 from vitals.gym.log import import_garmin as import_gym
 from vitals.ingest.pipeline import (
@@ -308,6 +309,40 @@ async def _refresh_derived(
     else:
         if answered is not None:
             log.info("sync.experiment_evaluated", status=answered.status)
+
+
+@dataclass(frozen=True, slots=True)
+class Held:
+    """What an account has after a rebuild: enough to see that it worked, no health data."""
+
+    workouts: int
+    activities: list[tuple[str | None, int]]
+
+
+async def rebuild_all(*, since: date | None = None, email: str | None = None) -> list[Held]:
+    """Rebuild every layer above bronze, for each connected account, and say what is held."""
+    async with get_sessionmaker()() as session:
+        users = [(user.id, user.timezone) for user in await sync_targets(session, email=email)]
+
+    held = []
+    for user_id, timezone in users:
+        async with get_sessionmaker()() as session:
+            oldest = since or await session.scalar(
+                select(func.min(RawPayload.calendar_date)).where(RawPayload.user_id == user_id)
+            )
+            days = (clock.today(timezone) - oldest).days + 1 if oldest else 0
+            await _refresh_derived(session, user_id=user_id, timezone=timezone, days=days)
+            kinds = await session.execute(
+                select(Activity.activity_type, func.count())
+                .where(Activity.user_id == user_id)
+                .group_by(Activity.activity_type)
+                .order_by(func.count().desc())
+            )
+            workouts = await session.scalar(
+                select(func.count()).select_from(GymWorkout).where(GymWorkout.user_id == user_id)
+            )
+            held.append(Held(workouts or 0, [(kind, count) for kind, count in kinds]))
+    return held
 
 
 async def run_history(*, start: date, end: date, email: str | None = None) -> SyncOutcome:

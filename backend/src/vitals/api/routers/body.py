@@ -7,8 +7,8 @@ from datetime import date, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import AwareDatetime, BaseModel, Field
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals import clock
@@ -202,6 +202,42 @@ class ActivitiesResponse(BaseModel):
     activities: list[ActivityView]
 
 
+class ActivityType(BaseModel):
+    type: str
+    label: str
+    count: int
+
+
+class ActivityLogResponse(BaseModel):
+    activities: list[ActivityView]
+    more: bool
+    # Every type this person has, most frequent first.
+    types: list[ActivityType]
+
+
+def _type_label(kind: str) -> str:
+    return kind.replace("_", " ").capitalize()
+
+
+def _activity_view(row: Activity, timezone: str) -> ActivityView:
+    assert row.started_at is not None  # every query here leaves out the undated
+    kind = row.activity_type or "other"
+    # Strength work barely moves the GPS, so its moving time reads near zero.
+    moving = row.moving_duration_s if row.distance_m else None
+    seconds = moving or row.duration_s or 0
+    return ActivityView(
+        id=row.external_id,
+        date=clock.day_of(row.started_at, timezone),
+        name=row.name or _type_label(kind),
+        type=kind,
+        started_at=row.started_at.isoformat(),
+        seconds=min(round(seconds), WHOLE_DAY_S),
+        duration=fmt.duration(seconds),
+        distance=f"{row.distance_m / 1000:.1f} km" if row.distance_m else None,
+        avg_hr=f"{round(row.avg_hr)} bpm" if row.avg_hr else None,
+    )
+
+
 async def activities_between(
     session: AsyncSession, user: AppUser, start: date, end: date
 ) -> ActivitiesResponse:
@@ -215,26 +251,7 @@ async def activities_between(
         )
         .order_by(Activity.started_at.desc())
     )
-    views = []
-    for row in rows:
-        assert row.started_at is not None  # the range comparison excludes nulls
-        kind = row.activity_type or "other"
-        # Strength work barely moves the GPS, so its moving time reads near zero.
-        moving = row.moving_duration_s if row.distance_m else None
-        seconds = moving or row.duration_s or 0
-        views.append(
-            ActivityView(
-                id=row.external_id,
-                date=clock.day_of(row.started_at, user.timezone),
-                name=row.name or kind.replace("_", " ").capitalize(),
-                type=kind,
-                started_at=row.started_at.isoformat(),
-                seconds=min(round(seconds), WHOLE_DAY_S),
-                duration=fmt.duration(seconds),
-                distance=f"{row.distance_m / 1000:.1f} km" if row.distance_m else None,
-                avg_hr=f"{round(row.avg_hr)} bpm" if row.avg_hr else None,
-            )
-        )
+    views = [_activity_view(row, user.timezone) for row in rows]
     return ActivitiesResponse(start=start, end=end, activities=views)
 
 
@@ -257,6 +274,38 @@ async def activities(
     until: Annotated[date | None, Query(description="Last day; default: `date` alone")] = None,
 ) -> ActivitiesResponse:
     return await activities_between(session, user, *activity_range(day, until, user.timezone))
+
+
+@router.get("/activities/log", response_model=ActivityLogResponse)
+async def activity_log(
+    user: CurrentUserDep,
+    session: SessionDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[AwareDatetime | None, Query(description="Only those started earlier")] = None,
+    kind: Annotated[str | None, Query(alias="type", max_length=64)] = None,
+) -> ActivityLogResponse:
+    """Every activity there is, newest first, a page at a time."""
+    mine = (Activity.user_id == user.id, Activity.started_at.is_not(None))
+    known = func.coalesce(Activity.activity_type, "other")
+    counts = await session.execute(
+        select(known, func.count())
+        .where(*mine)
+        .group_by(known)
+        .order_by(func.count().desc(), known)
+    )
+    statement = select(Activity).where(*mine)
+    if before is not None:
+        statement = statement.where(Activity.started_at < before)
+    if kind is not None:
+        statement = statement.where(known == kind)
+    rows = list(
+        await session.scalars(statement.order_by(Activity.started_at.desc()).limit(limit + 1))
+    )
+    return ActivityLogResponse(
+        activities=[_activity_view(row, user.timezone) for row in rows[:limit]],
+        more=len(rows) > limit,
+        types=[ActivityType(type=t, label=_type_label(t), count=n) for t, n in counts],
+    )
 
 
 # ── what only the person knows ──────────────────────────────────────────────────

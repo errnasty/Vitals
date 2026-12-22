@@ -180,6 +180,32 @@ async def test_sleep_and_activities_land_in_their_own_tables(
     assert await _value(pg_session, pg_user, c.SLEEP_DURATION) == 27000
 
 
+async def test_a_type_corrected_in_garmin_wins_over_the_page_fetched_before(
+    pg_session: AsyncSession, pg_user: AppUser
+) -> None:
+    def summary(kind: str) -> dict[str, object]:
+        return {
+            "activityId": 5,
+            "activityType": {"typeKey": kind},
+            "startTimeGMT": "2026-08-21 06:00:00",
+        }
+
+    page = {
+        "activityId": 5,
+        "activityTypeDTO": {"typeKey": "other"},
+        "summaryDTO": {"startTimeGMT": "2026-08-21T06:00:00.0"},
+    }
+    store = _store(pg_session, pg_user)
+    await store.store([RawRecord("activities", summary("other"), calendar_date=DAY)])
+    await store.store([RawRecord("activity", page, calendar_date=DAY, entity_key="5")])
+    await store.store([RawRecord("activities", summary("strength_training"), calendar_date=DAY)])
+
+    await normalize(pg_session, user_id=pg_user.id)
+
+    kinds = (await pg_session.scalars(select(Activity.activity_type))).all()
+    assert kinds == ["strength_training"]
+
+
 async def test_an_undated_payload_survives_a_windowed_run(
     pg_session: AsyncSession, pg_user: AppUser
 ) -> None:

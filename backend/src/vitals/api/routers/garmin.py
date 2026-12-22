@@ -474,7 +474,10 @@ async def run_sync_now(user_id: uuid.UUID) -> None:
             # Built for this user explicitly rather than resolved by email: the
             # request already knows who is asking, and `resolve_user` guessing from
             # a single-user shortcut is not something a button should rely on.
-            source = build_garmin_source(session, user_id=user_id)
+            user = await session.get(AppUser, user_id)
+            source = build_garmin_source(
+                session, user_id=user_id, timezone=user.timezone if user else None
+            )
             outcome = await source.incremental(days=window)
             log.info("garmin.manual_sync", status=outcome.status, stored=outcome.stored)
             if not outcome.ok:

@@ -1,0 +1,262 @@
+"""Turning what the watch recorded into the person's own gym log.
+
+Three rules hold everywhere here:
+
+* A workout nobody has saved is Garmin's draft, and follows Garmin.
+* A workout somebody saved is theirs. A re-sync never changes a set in it.
+* One session is one workout. When the watch catches up with something already logged by
+  hand, the activity attaches to that entry and the typed weights stay.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vitals import clock
+from vitals.db.models import Activity, AppUser, ExerciseSet, GymSet, GymWorkout
+from vitals.db.models.gym import FROM_GARMIN, FROM_PERSON
+from vitals.sources.garmin.endpoints import STRENGTH_TYPES
+
+# How far apart a hand-logged workout and a recorded one may be and still be the same.
+MATCH_WINDOW = timedelta(hours=3)
+
+
+@dataclass(frozen=True, slots=True)
+class SetEntry:
+    category: str | None
+    exercise: str | None
+    reps: int | None
+    weight_kg: float | None
+    duration_s: float | None = None
+
+    @classmethod
+    def of(cls, row: ExerciseSet | GymSet) -> SetEntry:
+        return cls(row.category, row.exercise, row.reps, row.weight_kg, row.duration_s)
+
+
+@dataclass
+class Imported:
+    created: int = 0
+    updated: int = 0
+    attached: int = 0
+
+
+async def import_garmin(
+    session: AsyncSession, *, user_id: uuid.UUID, since: date | None = None
+) -> Imported:
+    """Bring the log level with the strength sessions held in silver. Idempotent."""
+    user = await session.get(AppUser, user_id)
+    timezone = user.timezone if user else None
+
+    statement = select(Activity).where(
+        Activity.user_id == user_id,
+        Activity.activity_type.in_(STRENGTH_TYPES),
+        Activity.started_at.is_not(None),
+    )
+    if since is not None:
+        statement = statement.where(
+            Activity.started_at >= clock.bounds(since, since, timezone)[0] - timedelta(days=1)
+        )
+    activities = list(await session.scalars(statement.order_by(Activity.started_at)))
+    if not activities:
+        return Imported()
+
+    ids = [activity.external_id for activity in activities]
+    recorded: dict[str, list[SetEntry]] = {}
+    for row in await session.scalars(
+        select(ExerciseSet)
+        .where(ExerciseSet.user_id == user_id, ExerciseSet.activity_external_id.in_(ids))
+        .order_by(ExerciseSet.position)
+    ):
+        recorded.setdefault(row.activity_external_id, []).append(SetEntry.of(row))
+    known = {
+        workout.activity_external_id: workout
+        for workout in await session.scalars(
+            select(GymWorkout).where(
+                GymWorkout.user_id == user_id, GymWorkout.activity_external_id.in_(ids)
+            )
+        )
+    }
+
+    result = Imported()
+    for activity in activities:
+        sets = recorded.get(activity.external_id, [])
+        workout = known.get(activity.external_id)
+        if workout is not None:
+            if (
+                not workout.reviewed
+                and not workout.hidden
+                and sets != [SetEntry.of(s) for s in workout.sets]
+            ):
+                await replace_sets(session, workout, sets, source=FROM_GARMIN)
+                result.updated += 1
+            continue
+
+        assert activity.started_at is not None  # filtered above
+        day = clock.day_of(activity.started_at, timezone)
+        match = await _logged_by_hand(session, user_id, activity, day, timezone)
+        try:
+            async with session.begin_nested():
+                if match is not None:
+                    match.activity_external_id = activity.external_id
+                    match.started_at = activity.started_at
+                    match.duration_s = activity.duration_s
+                    if not match.sets:
+                        await replace_sets(session, match, sets, source=FROM_GARMIN)
+                    await session.flush()
+                    result.attached += 1
+                else:
+                    session.add(
+                        GymWorkout(
+                            user_id=user_id,
+                            performed_on=day,
+                            started_at=activity.started_at,
+                            duration_s=activity.duration_s,
+                            name=activity.name[:120] if activity.name else None,
+                            activity_external_id=activity.external_id,
+                            sets=_rows(user_id, sets, FROM_GARMIN),
+                        )
+                    )
+                    await session.flush()
+                    result.created += 1
+        except IntegrityError:
+            # The nightly sync and an opened logger met here. The other one's row stands.
+            continue
+    await session.commit()
+    return result
+
+
+async def _logged_by_hand(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    activity: Activity,
+    day: date,
+    timezone: str | None,
+) -> GymWorkout | None:
+    """The hand-logged workout this activity is the recording of, if there is one."""
+    assert activity.started_at is not None
+    begin = _aware(activity.started_at)
+    end = begin + timedelta(seconds=activity.duration_s or 0)
+    candidates = await session.scalars(
+        select(GymWorkout).where(
+            GymWorkout.user_id == user_id,
+            GymWorkout.performed_on == day,
+            GymWorkout.activity_external_id.is_(None),
+            GymWorkout.hidden.is_(False),
+        )
+    )
+    best: tuple[timedelta, GymWorkout] | None = None
+    for workout in candidates:
+        moment = workout.started_at
+        if moment is None and clock.day_of(workout.created_at, timezone) == day:
+            # Logged the same day with no time given: people log as they finish.
+            moment = workout.created_at
+        # Logged on a later day, nothing but the date is known, and the date matches.
+        gap = timedelta(0) if moment is None else _distance(_aware(moment), begin, end)
+        if gap <= MATCH_WINDOW and (best is None or gap < best[0]):
+            best = (gap, workout)
+    return best[1] if best else None
+
+
+def _distance(moment: datetime, begin: datetime, end: datetime) -> timedelta:
+    if moment < begin:
+        return begin - moment
+    return max(moment - end, timedelta(0))
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def _rows(user_id: uuid.UUID, sets: Sequence[SetEntry], source: str) -> list[GymSet]:
+    return [
+        GymSet(
+            user_id=user_id,
+            position=position,
+            category=entry.category,
+            exercise=entry.exercise,
+            reps=entry.reps,
+            weight_kg=entry.weight_kg,
+            duration_s=entry.duration_s,
+            source=source,
+        )
+        for position, entry in enumerate(sets)
+    ]
+
+
+async def replace_sets(
+    session: AsyncSession, workout: GymWorkout, sets: Sequence[SetEntry], *, source: str
+) -> None:
+    before = {SetEntry.of(row) for row in workout.sets if row.source == FROM_GARMIN}
+    workout.sets.clear()
+    # Positions are unique, so the old rows have to be gone before the new ones arrive.
+    await session.flush()
+    rows = _rows(workout.user_id, sets, source)
+    for row, entry in zip(rows, sets, strict=True):
+        if source == FROM_PERSON and entry in before:
+            row.source = FROM_GARMIN
+    workout.sets.extend(rows)
+    workout.updated_at = datetime.now(UTC)
+
+
+async def get(
+    session: AsyncSession, *, user_id: uuid.UUID, workout_id: uuid.UUID
+) -> GymWorkout | None:
+    """One workout, only if it is this person's."""
+    row: GymWorkout | None = await session.scalar(
+        select(GymWorkout).where(
+            GymWorkout.id == workout_id,
+            GymWorkout.user_id == user_id,
+            GymWorkout.hidden.is_(False),
+        )
+    )
+    return row
+
+
+async def recent(
+    session: AsyncSession, *, user_id: uuid.UUID, limit: int, before: date | None = None
+) -> list[GymWorkout]:
+    statement = select(GymWorkout).where(
+        GymWorkout.user_id == user_id, GymWorkout.hidden.is_(False)
+    )
+    if before is not None:
+        statement = statement.where(GymWorkout.performed_on < before)
+    return list(
+        await session.scalars(
+            statement.order_by(
+                GymWorkout.performed_on.desc(),
+                func.coalesce(GymWorkout.started_at, GymWorkout.created_at).desc(),
+            ).limit(limit)
+        )
+    )
+
+
+async def delete(session: AsyncSession, workout: GymWorkout) -> None:
+    if workout.activity_external_id is None:
+        await session.delete(workout)
+    else:
+        workout.hidden = True
+    await session.commit()
+
+
+async def last_used(session: AsyncSession, *, user_id: uuid.UUID) -> dict[str, GymSet]:
+    """The most recent weighted set of each exercise, to pre-fill the next one."""
+    rows = await session.scalars(
+        select(GymSet)
+        .join(GymWorkout, GymWorkout.id == GymSet.workout_id)
+        .where(
+            GymSet.user_id == user_id,
+            GymSet.exercise.is_not(None),
+            GymWorkout.hidden.is_(False),
+        )
+        .order_by(GymSet.exercise, GymWorkout.performed_on.desc(), GymSet.position.desc())
+        .distinct(GymSet.exercise)
+    )
+    return {row.exercise: row for row in rows if row.exercise}

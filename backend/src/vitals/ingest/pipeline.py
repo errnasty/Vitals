@@ -13,8 +13,9 @@ from datetime import date
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vitals import clock
 from vitals.config import Settings, get_settings
-from vitals.db.models import AppUser, SourceConnection
+from vitals.db.models import GARMIN_TOKENS, AppUser, Credential, SourceConnection
 from vitals.security.vault import build_vault
 from vitals.sources.base import SyncOutcome
 from vitals.sources.garmin import SOURCE, GarminClient, GarminSource, RateGovernor
@@ -68,8 +69,40 @@ async def resolve_user(session: AsyncSession, *, email: str | None = None) -> Ap
     return users[0]
 
 
+async def sync_targets(session: AsyncSession, *, email: str | None = None) -> list[AppUser]:
+    """Everyone a scheduled sync should run for.
+
+    Active accounts holding Garmin tokens. Someone who disconnected is skipped rather
+    than failed: their missing tokens would otherwise mark every run as broken. When
+    nobody has tokens, the single-account rules decide, so that a lone account that
+    needs a new login still says so.
+    """
+    if email is None:
+        connected = (
+            await session.scalars(
+                select(AppUser)
+                .join(SourceConnection, SourceConnection.user_id == AppUser.id)
+                .join(Credential, Credential.user_id == AppUser.id)
+                .where(
+                    SourceConnection.source == SOURCE,
+                    SourceConnection.status != "disabled",
+                    Credential.name == GARMIN_TOKENS,
+                    AppUser.is_active,
+                )
+                .order_by(AppUser.created_at, AppUser.id)
+            )
+        ).all()
+        if connected:
+            return list(connected)
+    return [await resolve_user(session, email=email)]
+
+
 def build_garmin_source(
-    session: AsyncSession, *, user_id: uuid.UUID, settings: Settings | None = None
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    settings: Settings | None = None,
+    timezone: str | None = None,
 ) -> GarminSource:
     settings = settings or get_settings()
     return GarminSource(
@@ -77,6 +110,8 @@ def build_garmin_source(
         user_id=user_id,
         vault=build_vault(session, settings),
         client_factory=_connect,
+        # "Today" is the day where the person is, not the day in UTC.
+        today=lambda: clock.today(timezone),
     )
 
 
@@ -84,11 +119,10 @@ async def _connect(tokens: str, governor: RateGovernor) -> GarminClient:
     return await GarminClient.from_tokens(tokens, governor=governor)
 
 
-async def run_incremental(
-    session: AsyncSession, *, email: str | None = None, days: int = 7
-) -> SyncOutcome:
-    user = await resolve_user(session, email=email)
-    return await build_garmin_source(session, user_id=user.id).incremental(days=days)
+async def run_incremental(session: AsyncSession, *, user: AppUser, days: int = 7) -> SyncOutcome:
+    return await build_garmin_source(session, user_id=user.id, timezone=user.timezone).incremental(
+        days=days
+    )
 
 
 async def run_backfill(

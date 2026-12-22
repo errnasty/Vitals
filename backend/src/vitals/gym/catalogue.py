@@ -1,0 +1,128 @@
+"""The exercises offered in the logger, in Garmin's own vocabulary.
+
+Garmin knows 1,800; a picker needs the few dozen people actually do. Anything the watch
+names that is not listed here still works: it is shown by its own name.
+
+`pattern` is what Strength is scored on. Only lifts whose load compares across people as
+a multiple of bodyweight have one: a curl or a leg press tells you little about that.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+SQUAT = "squat"
+HINGE = "hinge"
+PUSH = "push"
+PRESS = "press"
+PULL = "pull"
+
+PATTERN_LABELS = {
+    SQUAT: "Squat",
+    HINGE: "Deadlift",
+    PUSH: "Bench press",
+    PRESS: "Overhead press",
+    PULL: "Row or pull-up",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Exercise:
+    category: str
+    name: str
+    label: str
+    pattern: str | None = None
+    # The body is part of the load: a pull-up with 10 kg on a belt lifts 10 kg plus you.
+    bodyweight: bool = False
+    # A dumbbell is entered as the weight of one, and both are lifted.
+    pair: bool = False
+
+
+def _e(
+    category: str,
+    name: str,
+    label: str,
+    pattern: str | None = None,
+    *,
+    bodyweight: bool = False,
+    pair: bool = False,
+) -> Exercise:
+    return Exercise(category, name, label, pattern, bodyweight, pair)
+
+
+CATALOGUE: tuple[Exercise, ...] = (
+    _e("SQUAT", "BARBELL_BACK_SQUAT", "Back squat", SQUAT),
+    _e("SQUAT", "BARBELL_FRONT_SQUAT", "Front squat", SQUAT),
+    _e("SQUAT", "GOBLET_SQUAT", "Goblet squat"),
+    _e("SQUAT", "LEG_PRESS", "Leg press"),
+    _e("SQUAT", "BARBELL_HACK_SQUAT", "Hack squat"),
+    _e("LUNGE", "DUMBBELL_BULGARIAN_SPLIT_SQUAT", "Bulgarian split squat"),
+    _e("LUNGE", "DUMBBELL_LUNGE", "Dumbbell lunge"),
+    _e("LUNGE", "BARBELL_LUNGE", "Barbell lunge"),
+    _e("DEADLIFT", "BARBELL_DEADLIFT", "Deadlift", HINGE),
+    _e("DEADLIFT", "SUMO_DEADLIFT", "Sumo deadlift", HINGE),
+    _e("DEADLIFT", "TRAP_BAR_DEADLIFT", "Trap bar deadlift", HINGE),
+    _e("DEADLIFT", "ROMANIAN_DEADLIFT", "Romanian deadlift", HINGE),
+    _e("HIP_RAISE", "BARBELL_HIP_THRUST_WITH_BENCH", "Hip thrust"),
+    _e("LEG_CURL", "WEIGHTED_LEG_CURL", "Leg curl"),
+    _e("CRUNCH", "LEG_EXTENSIONS", "Leg extension"),
+    _e("CALF_RAISE", "WEIGHTED_STANDING_CALF_RAISE", "Standing calf raise"),
+    _e("CALF_RAISE", "WEIGHTED_SEATED_CALF_RAISE", "Seated calf raise"),
+    _e("BENCH_PRESS", "BARBELL_BENCH_PRESS", "Bench press", PUSH),
+    _e("BENCH_PRESS", "INCLINE_BARBELL_BENCH_PRESS", "Incline bench press", PUSH),
+    _e("BENCH_PRESS", "DUMBBELL_BENCH_PRESS", "Dumbbell bench press", PUSH, pair=True),
+    _e("BENCH_PRESS", "INCLINE_DUMBBELL_BENCH_PRESS", "Incline dumbbell press", PUSH, pair=True),
+    _e("FLYE", "DUMBBELL_FLYE", "Dumbbell flye"),
+    _e("FLYE", "CABLE_CROSSOVER", "Cable crossover"),
+    _e("PUSH_UP", "PUSH_UP", "Push-up"),
+    _e("SHOULDER_PRESS", "OVERHEAD_BARBELL_PRESS", "Overhead press", PRESS),
+    _e("SHOULDER_PRESS", "MILITARY_PRESS", "Military press", PRESS),
+    _e("SHOULDER_PRESS", "DUMBBELL_SHOULDER_PRESS", "Dumbbell shoulder press", PRESS, pair=True),
+    _e("LATERAL_RAISE", "DUMBBELL_LATERAL_RAISE", "Lateral raise"),
+    _e("ROW", "FACE_PULL", "Face pull"),
+    _e("PULL_UP", "PULL_UP", "Pull-up", PULL, bodyweight=True),
+    _e("PULL_UP", "WEIGHTED_PULL_UP", "Weighted pull-up", PULL, bodyweight=True),
+    _e("PULL_UP", "CHIN_UP", "Chin-up", PULL, bodyweight=True),
+    _e("PULL_UP", "WEIGHTED_CHIN_UP", "Weighted chin-up", PULL, bodyweight=True),
+    _e("PULL_UP", "LAT_PULLDOWN", "Lat pulldown", PULL),
+    _e("ROW", "BARBELL_ROW", "Barbell row", PULL),
+    _e("ROW", "BENT_OVER_ROW_WITH_BARBELL", "Bent-over row", PULL),
+    _e("ROW", "DUMBBELL_ROW", "Dumbbell row"),
+    _e("ROW", "SEATED_CABLE_ROW", "Seated cable row", PULL),
+    _e("ROW", "T_BAR_ROW", "T-bar row", PULL),
+    _e("SHRUG", "BARBELL_SHRUG", "Shrug"),
+    _e("CURL", "BARBELL_BICEPS_CURL", "Barbell curl"),
+    _e("CURL", "DUMBBELL_BICEPS_CURL", "Dumbbell curl"),
+    _e("CURL", "DUMBBELL_HAMMER_CURL", "Hammer curl"),
+    _e("CURL", "CABLE_BICEPS_CURL", "Cable curl"),
+    _e("TRICEPS_EXTENSION", "BODY_WEIGHT_DIP", "Dip"),
+    _e("TRICEPS_EXTENSION", "ROPE_PRESSDOWN", "Triceps pressdown"),
+    _e("TRICEPS_EXTENSION", "LYING_EZ_BAR_TRICEPS_EXTENSION", "Skull crusher"),
+    _e("PLANK", "PLANK", "Plank"),
+    _e("LEG_RAISE", "HANGING_LEG_RAISE", "Hanging leg raise"),
+    _e("CRUNCH", "CABLE_CRUNCH", "Cable crunch"),
+)
+
+BY_NAME = {exercise.name: exercise for exercise in CATALOGUE}
+
+# The watch often recognises the movement but not the variation ("BENCH_PRESS", no
+# name). These categories are one lift, near enough to score.
+_CATEGORY_PATTERN = {"BENCH_PRESS": PUSH, "DEADLIFT": HINGE, "SHOULDER_PRESS": PRESS}
+
+
+def find(category: str | None, name: str | None) -> Exercise | None:
+    if name:
+        return BY_NAME.get(name)
+    if category in _CATEGORY_PATTERN:
+        return Exercise(category, "", label_for(category, None), _CATEGORY_PATTERN[category])
+    return None
+
+
+def label_for(category: str | None, name: str | None) -> str:
+    known = BY_NAME.get(name) if name else None
+    if known is not None:
+        return known.label
+    raw = name or category
+    if not raw or raw == "UNKNOWN":
+        return "Unknown exercise"
+    return raw.strip("_").replace("_", " ").capitalize()

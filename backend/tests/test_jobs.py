@@ -7,6 +7,7 @@ anywhere reports an error. So the wiring is tested rather than assumed.
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -14,7 +15,8 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vitals.db.models import AppUser, MetricDaily
+from vitals.db.models import GARMIN_TOKENS, AppUser, Credential, MetricDaily, SourceConnection
+from vitals.ingest.pipeline import NoSuchUser
 from vitals.ingest.raw_store import RawRecord, RawStore
 from vitals.normalize import canonical as c
 from vitals.sources.base import FAILED, SUCCESS, SyncOutcome
@@ -129,15 +131,14 @@ async def test_only_the_synced_window_is_recomputed(
     assert days == [today - timedelta(days=1)]
 
 
-async def test_a_missing_account_is_a_warning_not_a_crash(
+async def test_no_accounts_says_so_before_any_work(
     pg_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The CLI turns this into "pending setup" rather than a crash every six hours."""
     _wire(monkeypatch, pg_session, SyncOutcome(status=SUCCESS, stored=1))
 
-    outcome = await jobs.run_sync(days=7)
-
-    assert outcome.status == SUCCESS
-    assert await _daily_rows(pg_session) == 0
+    with pytest.raises(NoSuchUser):
+        await jobs.run_sync(days=7)
 
 
 async def test_the_metric_written_is_the_canonical_one(
@@ -192,3 +193,59 @@ async def test_a_broken_brief_does_not_fail_the_sync(
 
     assert outcome.status == SUCCESS
     assert await _daily_rows(pg_session) == 1
+
+
+async def _connected(session: AsyncSession, *emails: str) -> list[AppUser]:
+    users = [AppUser(id=uuid.uuid4(), email=email) for email in emails]
+    session.add_all(users)
+    await session.flush()
+    for user in users:
+        session.add(SourceConnection(user_id=user.id, source="garmin", status="active"))
+        session.add(
+            Credential(user_id=user.id, name=GARMIN_TOKENS, ciphertext="x", fingerprint="x")
+        )
+    await session.commit()
+    return users
+
+
+async def test_every_connected_account_is_synced_spaced_apart(
+    pg_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One account's failure is reported, and is nobody else's problem."""
+    users = await _connected(pg_session, "a@example.com", "b@example.com", "c@example.com")
+    ids = [user.id for user in users]
+    # Signed in, never connected: not an error, and not synced.
+    pg_session.add(AppUser(id=uuid.uuid4(), email="d@example.com"))
+    await pg_session.commit()
+
+    seen: list[uuid.UUID] = []
+    pauses: list[float] = []
+    slow: list[tuple[uuid.UUID, int]] = []
+
+    async def incremental(session: AsyncSession, *, user: AppUser, days: int) -> SyncOutcome:
+        seen.append(user.id)
+        if user.id == ids[1]:
+            raise RuntimeError("boom")
+        return SyncOutcome(status=SUCCESS, requests=10, stored=1)
+
+    async def later(session: AsyncSession, *, user_id: uuid.UUID, share: int) -> None:
+        # History only starts once everybody's recent days are in.
+        assert len(seen) == 3
+        slow.append((user_id, share))
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+
+    monkeypatch.setattr(jobs, "get_sessionmaker", lambda: _Maker(pg_session))
+    monkeypatch.setattr(jobs, "run_incremental", incremental)
+    monkeypatch.setattr(jobs, "_repair", later)
+    monkeypatch.setattr(jobs, "_resume_backfill", later)
+    monkeypatch.setattr(jobs.asyncio, "sleep", pause)
+
+    outcome = await jobs.run_sync(days=7, normalize=False)
+
+    assert sorted(seen) == sorted(ids)
+    assert len(pauses) == 2 and all(p > 0 for p in pauses)
+    assert outcome.status == FAILED and "boom" in (outcome.detail or "")
+    assert (outcome.requests, outcome.stored) == (20, 2)
+    assert {u for u, _ in slow} == {ids[0], ids[2]} and {s for _, s in slow} == {3}

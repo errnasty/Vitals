@@ -1,0 +1,68 @@
+"""What the app may read when nobody is signed in: the nightly snapshot's two questions.
+
+Everywhere else the user comes from their own token. At two in the morning there is no
+token, so the app's scheduled job presents a shared key and names the account. It is
+read-only, returns only what the night job needs, and does not exist until
+`VITALS_SERVICE_KEY` is set.
+"""
+
+from __future__ import annotations
+
+import hmac
+import uuid
+from datetime import date
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+
+from vitals.api.deps import SessionDep, SettingsDep
+from vitals.api.routers.body import (
+    ActivitiesResponse,
+    StatsResponse,
+    activities_between,
+    activity_range,
+    stats_for,
+)
+from vitals.db.models import AppUser
+
+MIN_KEY = 32
+
+
+def _check_key(
+    settings: SettingsDep, key: Annotated[str | None, Header(alias="X-Service-Key")] = None
+) -> None:
+    expected = settings.service_key
+    if not expected or len(expected) < MIN_KEY:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    if key is None or not hmac.compare_digest(key.encode(), expected.encode()):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad service key")
+
+
+router = APIRouter(
+    prefix="/internal/users/{user_id}", tags=["internal"], dependencies=[Depends(_check_key)]
+)
+
+
+async def _account(user_id: uuid.UUID, session: SessionDep) -> AppUser:
+    user = await session.get(AppUser, user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such account")
+    return user
+
+
+AccountDep = Annotated[AppUser, Depends(_account)]
+
+
+@router.get("/stats", response_model=StatsResponse)
+async def stats(user: AccountDep, session: SessionDep) -> StatsResponse:
+    return await stats_for(session, user)
+
+
+@router.get("/activities", response_model=ActivitiesResponse)
+async def activities(
+    user: AccountDep,
+    session: SessionDep,
+    day: Annotated[date | None, Query(alias="date")] = None,
+    until: Annotated[date | None, Query()] = None,
+) -> ActivitiesResponse:
+    return await activities_between(session, user, *activity_range(day, until, user.timezone))

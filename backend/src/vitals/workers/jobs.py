@@ -11,23 +11,26 @@ and the reason there is no in-process scheduler anywhere in this codebase.
 
 from __future__ import annotations
 
+import asyncio
+import uuid
 from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vitals import clock
 from vitals.ai.brief import generate as write_brief
 from vitals.analytics import recompute as recompute_gold
 from vitals.coach.experiments import evaluate as evaluate_experiment
 from vitals.config import get_settings
-from vitals.db.models import RawPayload
+from vitals.db.models import AppUser, RawPayload
 from vitals.db.session import dispose_engine, get_sessionmaker
+from vitals.gym.log import import_garmin as import_gym
 from vitals.ingest.pipeline import (
-    NoSuchUser,
     build_garmin_source,
-    resolve_user,
     run_backfill,
     run_incremental,
+    sync_targets,
 )
 from vitals.insights.engine import refresh as refresh_insights
 from vitals.logging import get_logger
@@ -35,7 +38,7 @@ from vitals.normalize import normalize as normalize_silver
 from vitals.normalize.recordings import rebuild as rebuild_recordings
 from vitals.profile.fit import refresh as fit_profile
 from vitals.score import score as score_day
-from vitals.sources.base import SyncOutcome
+from vitals.sources.base import DEGRADED, FAILED, PARTIAL, SUCCESS, SyncOutcome
 
 log = get_logger(__name__)
 
@@ -54,16 +57,68 @@ async def run_sync(
         raise ValueError(f"unknown source {source!r}")
 
     async with get_sessionmaker()() as session:
-        outcome = await run_incremental(session, email=email, days=days)
-        if normalize and outcome.ok:
-            await _refresh_derived(session, source=source, email=email, days=days)
-        if outcome.ok:
-            await _resume_backfill(session, email=email)
-            await _repair(session, email=email)
-        return outcome
+        users = [user.id for user in await sync_targets(session, email=email)]
+
+    settings = get_settings()
+    outcomes: dict[uuid.UUID, SyncOutcome] = {}
+    for index, user_id in enumerate(users):
+        if index:
+            # Several Garmin logins from one address, back to back, looks like what it
+            # is. Spacing them costs a minute and nobody is waiting.
+            await asyncio.sleep(settings.user_gap_seconds)
+        outcomes[user_id] = await _sync_one(user_id, days=days, normalize=normalize)
+
+    # Everybody's recent days come before anybody's history: the first person's backfill
+    # must not stand between the third person and last night's sleep.
+    share = max(1, len(users))
+    for user_id in users:
+        if not outcomes[user_id].ok:
+            continue
+        async with get_sessionmaker()() as session:
+            await _resume_backfill(session, user_id=user_id, share=share)
+            await _repair(session, user_id=user_id, share=share)
+
+    return _combine(list(outcomes.values()))
 
 
-async def _repair(session: AsyncSession, *, email: str | None) -> None:
+async def _sync_one(user_id: uuid.UUID, *, days: int, normalize: bool) -> SyncOutcome:
+    """One person's sync. Whatever goes wrong stays theirs."""
+    try:
+        async with get_sessionmaker()() as session:
+            user = await session.get(AppUser, user_id)
+            if user is None:
+                return SyncOutcome(status=FAILED, detail="the account no longer exists")
+            timezone = user.timezone
+            outcome = await run_incremental(session, user=user, days=days)
+            if normalize and outcome.ok:
+                await _refresh_derived(session, user_id=user_id, timezone=timezone, days=days)
+    except Exception as exc:  # noqa: BLE001 - one account's bug is not everyone's outage
+        log.error("sync.user_failed", user_id=str(user_id), error=f"{type(exc).__name__}: {exc}")
+        return SyncOutcome(status=FAILED, detail=f"{type(exc).__name__}: {exc}")
+    log.info("sync.user_finished", user_id=str(user_id), status=outcome.status)
+    return outcome
+
+
+def _combine(outcomes: list[SyncOutcome]) -> SyncOutcome:
+    """One line for the cron: as bad as the worst account, so a failure is not hidden."""
+    if len(outcomes) == 1:
+        return outcomes[0]
+    severity = (SUCCESS, PARTIAL, DEGRADED, FAILED)
+    details = [
+        f"account {number}: {outcome.detail or outcome.status}"
+        for number, outcome in enumerate(outcomes, start=1)
+        if outcome.status != SUCCESS
+    ]
+    return SyncOutcome(
+        status=max((o.status for o in outcomes), key=severity.index),
+        requests=sum(o.requests for o in outcomes),
+        stored=sum(o.stored for o in outcomes),
+        unchanged=sum(o.unchanged for o in outcomes),
+        detail="; ".join(details) or None,
+    )
+
+
+async def _repair(session: AsyncSession, *, user_id: uuid.UUID, share: int = 1) -> None:
     """Fill holes in what is already held, then rebuild from the oldest day filled.
 
     Last, and capped, for the same reason the history pull is: it is the least urgent
@@ -72,14 +127,12 @@ async def _repair(session: AsyncSession, *, email: str | None) -> None:
     from vitals.ingest import backfill
 
     try:
-        user = await resolve_user(session, email=email)
-    except NoSuchUser:
-        return
-
-    try:
-        source = build_garmin_source(session, user_id=user.id)
+        user = await session.get(AppUser, user_id)
+        source = build_garmin_source(
+            session, user_id=user_id, timezone=user.timezone if user else None
+        )
         before = datetime.now(UTC)
-        outcome = await source.repair(max_requests=get_settings().repair_requests_per_run)
+        outcome = await source.repair(max_requests=get_settings().repair_requests_per_run // share)
         if not outcome.requests:
             return
         log.info(
@@ -92,15 +145,15 @@ async def _repair(session: AsyncSession, *, email: str | None) -> None:
         if outcome.stored:
             oldest = await session.scalar(
                 select(func.min(RawPayload.calendar_date)).where(
-                    RawPayload.user_id == user.id, RawPayload.first_seen_at >= before
+                    RawPayload.user_id == user_id, RawPayload.first_seen_at >= before
                 )
             )
-            await backfill.rebuild(session, user_id=user.id, since=oldest)
+            await backfill.rebuild(session, user_id=user_id, since=oldest)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.repair_failed", error=f"{type(exc).__name__}: {exc}")
 
 
-async def _resume_backfill(session: AsyncSession, *, email: str | None) -> None:
+async def _resume_backfill(session: AsyncSession, *, user_id: uuid.UUID, share: int = 1) -> None:
     """Carry on any history pull the connect-time run did not finish.
 
     A backfill is a cursor rather than an operation, so there is nothing to recover
@@ -111,15 +164,12 @@ async def _resume_backfill(session: AsyncSession, *, email: str | None) -> None:
     from vitals.ingest import backfill
 
     try:
-        user = await resolve_user(session, email=email)
-    except NoSuchUser:
-        return
-
-    try:
         # An account that has never asked for history gets asked for here, so a
         # connection made before this existed still ends up with its archive.
-        await backfill.ensure_requested(session, user_id=user.id)
-        result = await backfill.run(session, user_id=user.id)
+        await backfill.ensure_requested(session, user_id=user_id)
+        result = await backfill.run(
+            session, user_id=user_id, budget_s=backfill.DEFAULT_BUDGET_S / share
+        )
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.backfill_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -135,7 +185,7 @@ async def _resume_backfill(session: AsyncSession, *, email: str | None) -> None:
 
 
 async def _refresh_derived(
-    session: AsyncSession, *, source: str, email: str | None, days: int
+    session: AsyncSession, *, user_id: uuid.UUID, timezone: str | None, days: int
 ) -> None:
     """Rebuild silver then gold for the synced window. Never fails the sync it follows.
 
@@ -149,15 +199,10 @@ async def _refresh_derived(
     same reason and one more: it is the only step that can spend money, and it should
     never do so describing a layer that failed to build.
     """
+    # One day wider than asked, because the day in UTC and the day here can differ.
+    start = min(datetime.now(UTC).date(), clock.today(timezone)) - timedelta(days=days)
     try:
-        user = await resolve_user(session, email=email)
-    except NoSuchUser as exc:
-        log.warning("sync.derived_skipped", reason=str(exc))
-        return
-
-    start = datetime.now(UTC).date() - timedelta(days=days)
-    try:
-        silver = await normalize_silver(session, user_id=user.id, source=source, start=start)
+        silver = await normalize_silver(session, user_id=user_id, source="garmin", start=start)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.silver_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -170,9 +215,16 @@ async def _refresh_derived(
     )
 
     try:
+        gym = await import_gym(session, user_id=user_id, since=start)
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
+        log.error("sync.gym_failed", error=f"{type(exc).__name__}: {exc}")
+    else:
+        log.info("sync.gym_refreshed", created=gym.created, updated=gym.updated)
+
+    try:
         # Before gold, because the training-load model reads normalized power and
         # moving time from here when a recording exists.
-        recorded = await rebuild_recordings(session, user_id=user.id)
+        recorded = await rebuild_recordings(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - an enrichment never fails a sync
         log.error("sync.recordings_failed", error=f"{type(exc).__name__}: {exc}")
     else:
@@ -185,7 +237,7 @@ async def _refresh_derived(
             )
 
     try:
-        gold = await recompute_gold(session, user_id=user.id, start=start)
+        gold = await recompute_gold(session, user_id=user_id, start=start)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.gold_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -193,7 +245,7 @@ async def _refresh_derived(
     log.info("sync.gold_refreshed", days=gold.days, rows=gold.rows)
 
     try:
-        scored = await score_day(session, user_id=user.id, start=start)
+        scored = await score_day(session, user_id=user_id, start=start)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.score_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -201,7 +253,7 @@ async def _refresh_derived(
     log.info("sync.score_refreshed", scored=scored.scored, trusted=scored.trusted)
 
     try:
-        brief = await write_brief(session, user_id=user.id)
+        brief = await write_brief(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.brief_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -222,7 +274,7 @@ async def _refresh_derived(
         # Cheap to skip and expensive to run: the engine's first act is to count
         # tagged days, so an account with nothing logged costs one query. Only an
         # account that can actually support a test pays for the permutations.
-        found = await refresh_insights(session, user_id=user.id)
+        found = await refresh_insights(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.insights_failed", error=f"{type(exc).__name__}: {exc}")
         return
@@ -239,7 +291,7 @@ async def _refresh_derived(
         # Re-measured every sync rather than once: a maximum heart rate can only go
         # up, and a resting floor moves with fitness. Both are cheap — four queries
         # and some sorting — and a stale anchor silently skews every zone it defines.
-        anchors = await fit_profile(session, user_id=user.id)
+        anchors = await fit_profile(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.profile_failed", error=f"{type(exc).__name__}: {exc}")
     else:
@@ -250,7 +302,7 @@ async def _refresh_derived(
         # on a screen load means the verdict exists whether or not anyone opens the
         # app, which matters for a question whose whole value is that it was asked
         # before the days happened.
-        answered = await evaluate_experiment(session, user_id=user.id)
+        answered = await evaluate_experiment(session, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - reported, never fatal to the sync
         log.error("sync.experiment_failed", error=f"{type(exc).__name__}: {exc}")
     else:

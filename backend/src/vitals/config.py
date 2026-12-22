@@ -165,6 +165,13 @@ class Settings(BaseSettings):
     # eight minutes. Zero turns the repair pass off.
     repair_requests_per_run: int = Field(default=150, validation_alias="VITALS_REPAIR_REQUESTS")
 
+    # The pause between two people's syncs in one cron run.
+    user_gap_seconds: float = Field(default=45, validation_alias="VITALS_USER_GAP_SECONDS")
+
+    # Lets the app read stats and activities at night, when nobody is signed in to lend
+    # it a token. Read-only, and off unless set. 32 characters or more.
+    service_key: str | None = Field(default=None, validation_alias="VITALS_SERVICE_KEY")
+
     # ── AI ──────────────────────────────────────────────────────────────────────
     # Everything above this line works with none of it set. The daily brief composes
     # itself in Python when there is no key, so an unconfigured deployment loses the

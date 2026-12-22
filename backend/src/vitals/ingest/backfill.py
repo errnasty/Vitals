@@ -248,11 +248,13 @@ async def rebuild(session: AsyncSession, *, user_id: uuid.UUID, since: date | No
     """
     from vitals.ai.brief import generate as write_brief
     from vitals.analytics import recompute as recompute_gold
+    from vitals.gym.log import import_garmin as import_gym
     from vitals.normalize import normalize as normalize_silver
     from vitals.score import score as score_day
 
     try:
         await normalize_silver(session, user_id=user_id, source=SOURCE, start=since)
+        await import_gym(session, user_id=user_id, since=since)
         await recompute_gold(session, user_id=user_id, start=since)
         await score_day(session, user_id=user_id, start=since)
         await write_brief(session, user_id=user_id)

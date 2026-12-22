@@ -393,3 +393,18 @@ async def test_one_endpoint_raising_does_not_kill_the_run(
     )
     assert stored
     assert not any(row.endpoint == "rhr_daily" for row in stored)
+
+
+async def test_the_on_demand_pull_asks_for_very_little(
+    pg_session: AsyncSession, pg_user: AppUser
+) -> None:
+    """Someone is standing in a gym waiting: activities and sets, no recordings."""
+    client = FakeGarmin()
+    source = await _source(pg_session, pg_user, client)
+
+    outcome = await source.today()
+
+    assert outcome.ok
+    methods = {name for name, _ in client.calls}
+    assert methods <= {"get_activities_by_date", "get_activity_exercise_sets"}
+    assert client.count("get_activities_by_date") == 1

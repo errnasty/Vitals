@@ -25,6 +25,7 @@ from vitals.db.models.experiment import (
     RUNNING,
     Experiment,
 )
+from vitals.db.models.gym import GymSet, GymWorkout, UserGoal
 from vitals.db.models.insight import Insight
 from vitals.db.models.metric import MetricDaily, MetricSample
 from vitals.db.models.raw_file import RawFile
@@ -67,6 +68,8 @@ __all__ = [
     "ExerciseSet",
     "Experiment",
     "FetchMark",
+    "GymSet",
+    "GymWorkout",
     "Insight",
     "MetricDaily",
     "MetricSample",
@@ -80,5 +83,6 @@ __all__ = [
     "SleepSession",
     "SourceConnection",
     "SyncRun",
+    "UserGoal",
     "VitalsScore",
 ]

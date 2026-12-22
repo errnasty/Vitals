@@ -158,6 +158,23 @@ class GarminSource:
 
         return await self._run(plan, kind="repair", after=fill_details)
 
+    async def today(self) -> SyncOutcome:
+        """Today's activities and their exercise sets, for someone waiting on a screen.
+
+        A handful of requests rather than a sync's few dozen: everything else about the
+        day arrives with the next scheduled run. Yesterday is included for a session
+        that ended after midnight.
+        """
+        end = self._today()
+        start = end - timedelta(days=1)
+        call = PlannedCall(
+            "activities",
+            "get_activities_by_date",
+            (start.isoformat(), end.isoformat()),
+            window=(start, end),
+        )
+        return await self._run([call], kind="today", sets_only=True)
+
     async def coverage(self, *, since: date | None = None) -> coverage.Coverage:
         """What exists, up to yesterday: today is always unfinished."""
         until = self._today() - timedelta(days=1)
@@ -172,7 +189,12 @@ class GarminSource:
     # ── the run ────────────────────────────────────────────────────────────────
 
     async def _run(
-        self, plan: list[PlannedCall], *, kind: str, after: AfterPlan | None = None
+        self,
+        plan: list[PlannedCall],
+        *,
+        kind: str,
+        after: AfterPlan | None = None,
+        sets_only: bool = False,
     ) -> SyncOutcome:
         connection = await self._connection()
         threshold = self._limits.failure_threshold
@@ -197,7 +219,12 @@ class GarminSource:
 
         log.info("garmin.sync_started", run_id=str(run.id), kind=kind, planned_calls=len(plan))
         outcome = await self._execute(
-            plan, run_id=run.id, governor=governor, connection=connection, after=after
+            plan,
+            run_id=run.id,
+            governor=governor,
+            connection=connection,
+            after=after,
+            sets_only=sets_only,
         )
 
         run.status = outcome.status
@@ -228,6 +255,7 @@ class GarminSource:
         governor: RateGovernor,
         connection: SourceConnection,
         after: AfterPlan | None = None,
+        sets_only: bool = False,
     ) -> SyncOutcome:
         try:
             # Before connecting, not after: resuming a session is itself a network
@@ -259,7 +287,9 @@ class GarminSource:
         try:
             for call in plan:
                 await self._execute_call(client, call, run_id=run_id, progress=progress)
-            await self._sync_activities(client, plan, run_id=run_id, progress=progress)
+            await self._sync_activities(
+                client, plan, run_id=run_id, progress=progress, sets_only=sets_only
+            )
             if after is not None:
                 await after(client, run_id, progress)
         except NeedsReauth as exc:
@@ -394,6 +424,7 @@ class GarminSource:
         *,
         run_id: uuid.UUID,
         progress: _Progress,
+        sets_only: bool = False,
     ) -> None:
         """Fetch detail for activities bronze has not seen before.
 
@@ -407,6 +438,8 @@ class GarminSource:
         summaries = await self._activity_summaries(run_id)
         fresh_since = self._today() - timedelta(days=SETS_RECHECK_DAYS)
         for detail in ACTIVITY_DETAIL:
+            if sets_only and detail.name != "activity_exercise_sets":
+                continue
             known = await coverage.answered_entities(
                 self._session, user_id=self._user_id, endpoint=detail.name
             )
@@ -421,6 +454,8 @@ class GarminSource:
                         client, detail, activity_id, day, run_id=run_id, progress=progress
                     )
 
+        if sets_only:
+            return
         await self._download_recordings(
             client, [(key, day) for key, day, _ in summaries], progress=progress
         )

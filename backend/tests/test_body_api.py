@@ -21,6 +21,7 @@ from vitals.db.models import (
     Credential,
     DerivedDaily,
     ExerciseSet,
+    GymSet,
     GymWorkout,
     MetricDaily,
     SourceConnection,
@@ -514,3 +515,26 @@ async def test_the_night_job_needs_its_key(client: ClientFactory, user: AppUser)
         assert (await http.get(path, headers=key)).status_code == 200
         nobody = f"/internal/users/{uuid.uuid4()}/activities"
         assert (await http.get(nobody, headers=key)).status_code == 404
+
+
+async def test_deleting_my_account_takes_everything_of_mine_only(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    pg_session.add_all(
+        [
+            Credential(user_id=owner, name=GARMIN_TOKENS, ciphertext="x", fingerprint="x")
+            for owner in (USER_ID, OTHER_ID)
+        ]
+        + [UserGoal(user_id=owner, bodyweight_kg=70) for owner in (USER_ID, OTHER_ID)]
+    )
+    await pg_session.commit()
+    async with client() as http:
+        body = {"date": TODAY.isoformat(), "sets": [_bench()]}
+        for who in (ME, OTHER):
+            assert (await http.post("/gym/workouts", headers=who, json=body)).status_code == 201
+        assert (await http.delete("/auth/me")).status_code == 401
+        assert (await http.delete("/auth/me", headers=ME)).status_code == 204
+    for model in (AppUser, Credential, UserGoal, GymWorkout, GymSet):
+        column = model.id if model is AppUser else model.user_id
+        owners = set(await pg_session.scalars(select(column)))
+        assert owners == {OTHER_ID}, model.__name__

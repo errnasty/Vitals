@@ -10,10 +10,10 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter
+from fastapi import APIRouter, status
 from pydantic import BaseModel, ConfigDict
 
-from vitals.api.deps import CurrentPrincipalDep, CurrentUserDep
+from vitals.api.deps import CurrentPrincipalDep, CurrentUserDep, SessionDep
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -61,3 +61,11 @@ async def me(user: CurrentUserDep, principal: CurrentPrincipalDep) -> MeResponse
             session_id=principal.session_id,
         ),
     )
+
+
+@router.delete("/me", status_code=status.HTTP_204_NO_CONTENT, summary="Delete everything of mine")
+async def delete_me(user: CurrentUserDep, session: SessionDep) -> None:
+    """Removes the user and, through the foreign keys, all they own: raw payloads,
+    metrics, workouts, goals and the stored Garmin tokens."""
+    await session.delete(user)
+    await session.commit()

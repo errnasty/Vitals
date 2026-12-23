@@ -20,6 +20,8 @@ COPY alembic.ini ./
 COPY alembic ./alembic
 COPY src ./src
 RUN uv sync --frozen --no-dev
+# The server sleeps when nobody uses it. Compiled ahead, it wakes up sooner.
+RUN python -m compileall -q src
 
 EXPOSE 8000
 

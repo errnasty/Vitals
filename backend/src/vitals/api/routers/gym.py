@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
@@ -38,12 +39,17 @@ ON_DEMAND_EVERY = timedelta(minutes=10)
 MAX_SETS = 200
 # Enough sessions to see a routine in, and to find when each exercise was last done.
 ROUTINE_SESSIONS = 60
+# What counts as trained lately, and how long after the last session that's still worth showing.
+TRAINED_DAYS = 14
+TRAINED_WITHIN = timedelta(weeks=8)
 
 
 class SetView(BaseModel):
     category: str | None
     exercise: str | None
     label: str
+    # What it mainly trains. None for something the watch didn't recognise.
+    part: catalogue.Part | None
     reps: int | None
     weight_kg: float | None
     duration_s: float | None
@@ -122,6 +128,15 @@ class NextSession(BaseModel):
     exercises: list[NextExercise]
 
 
+class Trained(BaseModel):
+    """Sets done lately, by the part of the body they train."""
+
+    days: int
+    parts: dict[catalogue.Part, int]
+    # Sets nobody has named the exercise of, so they count towards no part.
+    unknown: int
+
+
 class SetInput(BaseModel):
     category: str | None = Field(default=None, max_length=64, pattern=r"^[A-Z0-9_]+$")
     exercise: str | None = Field(default=None, max_length=96, pattern=r"^[A-Z0-9_]+$")
@@ -172,6 +187,7 @@ def _set_view(row: GymSet | gym.SetEntry) -> SetView:
         category=row.category,
         exercise=row.exercise,
         label=catalogue.label_for(row.category, row.exercise),
+        part=catalogue.part_of(row.category, row.exercise),
         reps=row.reps,
         weight_kg=row.weight_kg,
         duration_s=row.duration_s,
@@ -296,6 +312,35 @@ async def next_session(user: CurrentUserDep, session: SessionDep) -> NextSession
             )
             for e in plan.exercises
         ],
+    )
+
+
+@router.get("/gym/trained", response_model=Trained | None)
+async def trained(user: CurrentUserDep, session: SessionDep) -> Trained | None:
+    """Sets for each part of the body in the last two weeks. None for who isn't at the gym."""
+    today = clock.today(user.timezone)
+    rows = await session.execute(
+        select(GymWorkout.performed_on, GymSet.category, GymSet.exercise)
+        .join(GymSet, GymSet.workout_id == GymWorkout.id)
+        .where(
+            GymWorkout.user_id == user.id,
+            GymWorkout.hidden.is_(False),
+            GymWorkout.performed_on > today - TRAINED_WITHIN,
+            GymWorkout.performed_on <= today,
+            or_(GymSet.reps > 0, GymSet.duration_s > 0),
+        )
+    )
+    done = rows.all()
+    if not done:
+        return None
+    since = today - timedelta(days=TRAINED_DAYS)
+    counts: Counter[catalogue.Part | None] = Counter(
+        catalogue.part_of(category, name) for day, category, name in done if day > since
+    )
+    return Trained(
+        days=TRAINED_DAYS,
+        parts={part: counts[part] for part in catalogue.PARTS},
+        unknown=counts[None],
     )
 
 

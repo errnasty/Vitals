@@ -185,6 +185,49 @@ async def test_the_next_session_follows_the_log(client: ClientFactory, user: App
         assert (await http.get("/gym/next", headers=OTHER)).json() is None
 
 
+async def test_sets_are_counted_by_the_part_they_train(
+    client: ClientFactory, user: AppUser
+) -> None:
+    async def log(http: httpx.AsyncClient, ago: int, *sets: dict[str, object]) -> str:
+        day = (TODAY - timedelta(days=ago)).isoformat()
+        made = await http.post("/gym/workouts", headers=ME, json={"date": day, "sets": [*sets]})
+        return str(made.json()["id"])
+
+    extension = {"category": "CRUNCH", "exercise": "LEG_EXTENSIONS", "reps": 12, "weight_kg": 40}
+    unnamed = {"category": "UNKNOWN", "exercise": None, "reps": 10}
+    async with client() as http:
+        assert (await http.get("/gym/trained", headers=ME)).json() is None
+        await log(http, 14, _bench())
+        body = (await http.get("/gym/trained", headers=ME)).json()
+        # Two weeks ago to the day is just out, but it's still someone who trains.
+        assert body["days"] == 14
+        assert set(body["parts"].values()) == {0}
+
+        await log(http, 13, _bench(), _bench(), extension, unnamed)
+        gone = await log(http, 1, _bench())
+        await http.delete(f"/gym/workouts/{gone}", headers=ME)
+        body = (await http.get("/gym/trained", headers=ME)).json()
+        assert body["parts"] == {
+            "chest": 2, "shoulders": 0, "arms": 0, "core": 0, "back": 0, "legs": 1,
+        }  # fmt: skip
+        assert body["unknown"] == 1
+        assert (await _log(http))[0]["sets"][0]["part"] == "chest"
+        # Someone else's log says nothing about it.
+        assert (await http.get("/gym/trained", headers=OTHER)).json() is None
+
+
+async def test_a_session_deleted_from_the_watch_is_not_counted(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    await _session_on_watch(pg_session)
+    await import_garmin(pg_session, user_id=USER_ID)
+    async with client() as http:
+        (draft,) = await _log(http)
+        assert (await http.get("/gym/trained", headers=ME)).json()["parts"]["chest"] == 2
+        await http.delete(f"/gym/workouts/{draft['id']}", headers=ME)
+        assert (await http.get("/gym/trained", headers=ME)).json() is None
+
+
 async def test_the_watch_makes_a_draft_and_keeps_it_current(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:

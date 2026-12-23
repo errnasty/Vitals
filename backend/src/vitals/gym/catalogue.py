@@ -10,6 +10,7 @@ a multiple of bodyweight have one: a curl or a leg press tells you little about 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 SQUAT = "squat"
 HINGE = "hinge"
@@ -126,3 +127,57 @@ def label_for(category: str | None, name: str | None) -> str:
     if not raw or raw == "UNKNOWN":
         return "Unknown exercise"
     return raw.strip("_").replace("_", " ").capitalize()
+
+
+# ── the part of the body it trains ──────────────────────────────────────────────
+
+Part = Literal["chest", "shoulders", "arms", "core", "back", "legs"]
+PARTS: tuple[Part, ...] = ("chest", "shoulders", "arms", "core", "back", "legs")
+
+# One main part each, so a set is counted once. By category, since that covers all of
+# Garmin's exercises and is often all the watch knows. What works everything (cardio,
+# warm-ups, battle ropes) is left out rather than guessed at.
+_CATEGORY_PART: dict[str, Part] = {
+    "BENCH_PRESS": "chest",
+    "FLYE": "chest",
+    "PUSH_UP": "chest",
+    "LATERAL_RAISE": "shoulders",
+    "SHOULDER_PRESS": "shoulders",
+    "SHOULDER_STABILITY": "shoulders",
+    "CURL": "arms",
+    "TRICEPS_EXTENSION": "arms",
+    "CARRY": "core",
+    "CHOP": "core",
+    "CORE": "core",
+    "CRUNCH": "core",
+    "LEG_RAISE": "core",
+    "PLANK": "core",
+    "SIT_UP": "core",
+    "HYPEREXTENSION": "back",
+    "PULL_UP": "back",
+    "ROW": "back",
+    "SHRUG": "back",
+    "CALF_RAISE": "legs",
+    "DEADLIFT": "legs",
+    "HIP_RAISE": "legs",
+    "HIP_STABILITY": "legs",
+    "HIP_SWING": "legs",
+    "LEG_CURL": "legs",
+    "LUNGE": "legs",
+    "OLYMPIC_LIFT": "legs",
+    "PLYO": "legs",
+    "SLED": "legs",
+    "SQUAT": "legs",
+}
+# Where Garmin files an exercise under something else.
+_NAME_PART: dict[str, Part] = {"LEG_EXTENSIONS": "legs", "FACE_PULL": "shoulders"}
+
+
+def part_of(category: str | None, name: str | None) -> Part | None:
+    """The part an exercise mainly trains. None when the watch didn't recognise it."""
+    if name in _NAME_PART:
+        return _NAME_PART[name]
+    if category is None or category == "UNKNOWN":
+        known = BY_NAME.get(name) if name else None
+        category = known.category if known else None
+    return _CATEGORY_PART.get(category) if category else None

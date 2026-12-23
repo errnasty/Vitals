@@ -10,6 +10,7 @@ What the Doppelgänger app reads from this service, and the rules behind the two
 | `GET/POST /gym/workouts`, `PUT/DELETE /gym/workouts/{id}` | The gym log |
 | `GET /gym/exercises` | The picker: your lifts with their last weight, then the rest |
 | `GET /gym/next` | The session whose turn it is, with weights from last time (`vitals/gym/next.py`) |
+| `GET /gym/trained` | Sets of the last 14 days by the part of the body they train. Each set in the log says its `part` too (`vitals/gym/catalogue.py`) |
 | `GET /training-plan` | Garmin's planned workouts for the week ahead, ticked off by what was recorded |
 | `GET /days` | Sleep and training by day, for the app's comparisons |
 | `POST /sync/today` | Fetch today's activities now, at most once per 10 minutes |

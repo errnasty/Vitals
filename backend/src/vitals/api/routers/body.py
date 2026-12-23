@@ -226,12 +226,15 @@ def type_label(kind: str) -> str:
     return kind.replace("_", " ").capitalize()
 
 
+def seconds_of(row: Activity) -> float:
+    # Strength work barely moves the GPS, so its moving time reads near zero.
+    return (row.moving_duration_s if row.distance_m else None) or row.duration_s or 0
+
+
 def activity_view(row: Activity, timezone: str) -> ActivityView:
     assert row.started_at is not None  # every query here leaves out the undated
     kind = row.activity_type or "other"
-    # Strength work barely moves the GPS, so its moving time reads near zero.
-    moving = row.moving_duration_s if row.distance_m else None
-    seconds = moving or row.duration_s or 0
+    seconds = seconds_of(row)
     return ActivityView(
         id=row.external_id,
         date=clock.day_of(row.started_at, timezone),

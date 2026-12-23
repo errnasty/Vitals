@@ -165,6 +165,26 @@ async def test_nonsense_is_refused(client: ClientFactory, user: AppUser) -> None
             assert (await http.post("/gym/workouts", headers=ME, json=body)).status_code == 422
 
 
+async def test_the_next_session_follows_the_log(client: ClientFactory, user: AppUser) -> None:
+    async with client() as http:
+        assert (await http.get("/gym/next", headers=ME)).json() is None
+        row = {"category": "ROW", "exercise": "BARBELL_ROW", "reps": 8, "weight_kg": 40}
+        for ago in (6, 2):
+            day = (TODAY - timedelta(days=ago)).isoformat()
+            made = await http.post(
+                "/gym/workouts", headers=ME, json={"date": day, "sets": [_bench()] * 2 + [row]}
+            )
+        body = (await http.get("/gym/next", headers=ME)).json()
+        assert (body["like"], body["turns"]) == (made.json()["id"], False)
+        bench, rows = body["exercises"]
+        assert (bench["label"], len(bench["sets"])) == ("Bench press", 2)
+        assert bench["sets"][0]["weight_kg"] == 62.5
+        assert "2.5 kg more" in bench["why"]
+        assert rows["label"] == "Barbell row"
+        # Someone else's log says nothing about it.
+        assert (await http.get("/gym/next", headers=OTHER)).json() is None
+
+
 async def test_the_watch_makes_a_draft_and_keeps_it_current(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:
@@ -494,6 +514,94 @@ def _page(endpoint: str, payload: Any, key: str) -> RawPayload:
         payload=payload,
         payload_hash=endpoint,
     )
+
+
+async def test_days_say_what_was_slept_and_trained(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    noon = datetime.combine(TODAY, time(12), UTC)
+    pg_session.add_all(
+        MetricDaily(
+            user_id=USER_ID,
+            source="garmin",
+            metric="sleep_duration",
+            calendar_date=TODAY - timedelta(days=ago),
+            value=value,
+            unit="s",
+        )
+        for ago, value in ((4, 25000), (2, 27000), (0, 28000))
+    )
+    for key, ago in (("1", 3), ("2", 3), ("3", 2)):
+        await _session_on_watch(pg_session, key=key, at=noon - timedelta(days=ago))
+    walk = await pg_session.scalar(select(Activity).where(Activity.external_id == "3"))
+    assert walk is not None
+    walk.activity_type = "walking"
+    await pg_session.commit()
+    async with client() as http:
+        body = (await http.get("/days?days=30", headers=ME)).json()
+        assert [(d["asleep_s"], d["trained_s"]) for d in body["days"]] == [
+            (25000, 0),
+            # The watch was off that night, and worn for two sessions.
+            (None, 5400),
+            # A walk isn't training.
+            (27000, 0),
+            # Nothing at all is known here. Today isn't over, so it isn't listed.
+            (None, None),
+        ]
+        assert body["days"][0]["date"] == (TODAY - timedelta(days=4)).isoformat()
+        assert (await http.get("/days", headers=OTHER)).json()["days"] == []
+
+
+async def test_the_training_plan_covers_the_week_ahead(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    async with client() as http:
+        empty = (await http.get("/training-plan", headers=ME)).json()
+        assert (empty["name"], empty["workouts"]) == (None, [])
+
+        def planned(ago: int, name: str, kind: str) -> dict[str, Any]:
+            day = (TODAY - timedelta(days=ago)).isoformat()
+            return {
+                "scheduleDate": day,
+                "workoutName": name,
+                "workoutType": kind,
+                "tpPlanName": "10K plan",
+                "estimatedDurationInSecs": 2700,
+            }
+
+        week = [
+            planned(1, "Yesterday", "running"),
+            planned(0, "Lifting", "strength_training"),
+            planned(0, "Base", "running"),
+            planned(-2, "Tempo", "running"),
+            planned(-9, "Far off", "running"),
+        ]
+        pg_session.add_all(
+            [
+                _page("planned_workouts", {"data": {"workoutScheduleSummariesScalar": week}}, "a"),
+                # A later answer that was no answer changes nothing.
+                RawPayload(
+                    user_id=USER_ID,
+                    source="garmin",
+                    endpoint="planned_workouts",
+                    payload={"data": None},
+                    payload_hash="error",
+                    last_seen_at=datetime.now(UTC) + timedelta(hours=1),
+                ),
+            ]
+        )
+        await _session_on_watch(pg_session, at=datetime.now(UTC))
+        await pg_session.commit()
+
+        body = (await http.get("/training-plan", headers=ME)).json()
+        assert body["name"] == "10K plan"
+        assert [(w["name"], w["duration"], w["activity_id"]) for w in body["workouts"]] == [
+            # Recorded, though the plan hasn't heard yet.
+            ("Lifting", "45m", "900"),
+            ("Base", "45m", None),
+            ("Tempo", "45m", None),
+        ]
+        assert (await http.get("/training-plan", headers=OTHER)).json()["workouts"] == []
 
 
 async def test_one_run_opens_with_laps_traces_zones_and_what_is_usual(

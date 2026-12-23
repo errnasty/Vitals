@@ -15,8 +15,10 @@ from datetime import date, timedelta
 from typing import Any
 
 from vitals.sources.garmin.endpoints import (
+    COACH_WEEK,
     DAILY_ENDPOINTS,
     HISTORY_RANGE,
+    PLANNED_WORKOUTS,
     RANGE_ENDPOINTS,
     SNAPSHOT_ENDPOINTS,
     Endpoint,
@@ -28,6 +30,9 @@ from vitals.sources.garmin.endpoints import (
 # a single call cannot expand into hundreds of internal pagination requests the
 # governor never sees.
 ACTIVITY_WINDOW_DAYS = 90
+
+# How far ahead planned workouts are asked for.
+PLAN_WEEKS = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +141,8 @@ def plan_incremental(*, today: date, days: int = 7) -> list[PlannedCall]:
             PlannedCall(endpoint.name, endpoint.method, (), dict(endpoint.kwargs), spec=endpoint)
         )
 
+    calls.extend(_training_calls(today))
+
     calls.append(
         PlannedCall(
             "activities",
@@ -145,6 +152,27 @@ def plan_incremental(*, today: date, days: int = 7) -> list[PlannedCall]:
         )
     )
     return calls
+
+
+def _training_calls(today: date) -> list[PlannedCall]:
+    """What is planned. Whole weeks, so the same question is asked all week long and
+    bronze keeps a new version only when the plan changes."""
+    monday = today - timedelta(days=today.weekday())
+    end = monday + timedelta(weeks=PLAN_WEEKS, days=-1)
+    questions = (
+        (
+            PLANNED_WORKOUTS,
+            f'workoutScheduleSummariesScalar(startDate:"{monday}", endDate:"{end}")',
+        ),
+        (
+            COACH_WEEK,
+            f'trainingPlanScalar(calendarDate:"{monday}", lang:"en-US", firstDayOfWeek:"monday")',
+        ),
+    )
+    return [
+        PlannedCall(endpoint.name, endpoint.method, ({"query": f"query{{{ask}}}"},), spec=endpoint)
+        for endpoint, ask in questions
+    ]
 
 
 def plan_backfill(*, start: date, end: date) -> list[PlannedCall]:

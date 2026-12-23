@@ -178,6 +178,26 @@ SNAPSHOT_ENDPOINTS: tuple[Endpoint, ...] = (
     ),
 )
 
+# What is planned, from Garmin's calendar and from its own coach. Both are questions put
+# to Garmin's query gateway, so what is asked is built with the dates (plan.py). Stored
+# undated, like a snapshot, and read back by `vitals.training`: nothing goes into silver.
+PLANNED_WORKOUTS = Endpoint(
+    "planned_workouts",
+    "query_garmin_graphql",
+    Kind.NO_ARGS,
+    in_backfill=False,
+    optional=True,
+    note="workouts on the Garmin calendar, a training plan's included",
+)
+COACH_WEEK = Endpoint(
+    "coach_week",
+    "query_garmin_graphql",
+    Kind.NO_ARGS,
+    in_backfill=False,
+    optional=True,
+    note="this week of an active Garmin Coach plan, rest days included",
+)
+
 # How the past is filled in for data the daily run asks about one day at a time.
 # Readiness has a range version; it is used here rather than daily because the per-day
 # call is the one with a track record, and this one only has to work eventually.

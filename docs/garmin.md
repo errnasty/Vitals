@@ -281,7 +281,13 @@ activity detail that old activities never had. Data that can only be asked for o
 a time costs seven requests a day, so a year of it arrives over about four days of syncs.
 Run it by hand with `vitals repair`, or preview it with `vitals repair --dry-run`.
 
+The training plan comes from two questions put to Garmin's query gateway in every daily
+run: `planned_workouts` (the calendar, four weeks from this Monday) and `coach_week` (an
+active Garmin Coach plan, this week). They stay in bronze and are read back by
+`vitals.training`; `training.nothing_read` in the log names the keys when an answer held
+no workouts.
+
 The newest endpoints (`one_rep_max`, `lactate_threshold`, `personal_records`, heart-rate
-zones and exercise sets) were written from the library's documentation. Until a real
+zones, exercise sets and the training plan) were written from the library's documentation. Until a real
 account has answered, watch the logs for `normalize.barren_payloads`: it names the keys
 Garmin really sent, without any values.

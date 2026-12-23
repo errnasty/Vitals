@@ -24,6 +24,7 @@ from vitals.db.models import (
 from vitals.db.models.gym import FROM_PERSON
 from vitals.gym import catalogue
 from vitals.gym import log as gym
+from vitals.gym import next as coming
 from vitals.logging import get_logger
 from vitals.sources.files import SOURCE as FILE_SOURCE
 from vitals.sources.garmin import SOURCE
@@ -35,6 +36,8 @@ router = APIRouter(tags=["gym"])
 
 ON_DEMAND_EVERY = timedelta(minutes=10)
 MAX_SETS = 200
+# Enough sessions to see a routine in, and to find when each exercise was last done.
+ROUTINE_SESSIONS = 60
 
 
 class SetView(BaseModel):
@@ -104,6 +107,21 @@ class ExerciseView(BaseModel):
     last_weight_kg: float | None = None
 
 
+class NextExercise(BaseModel):
+    label: str
+    sets: list[SetView]
+    # In words: why this much.
+    why: str
+
+
+class NextSession(BaseModel):
+    # The session it is modelled on, and whether it takes turns with others.
+    like: uuid.UUID
+    like_date: date
+    turns: bool
+    exercises: list[NextExercise]
+
+
 class SetInput(BaseModel):
     category: str | None = Field(default=None, max_length=64, pattern=r"^[A-Z0-9_]+$")
     exercise: str | None = Field(default=None, max_length=96, pattern=r"^[A-Z0-9_]+$")
@@ -149,7 +167,7 @@ def _view(workout: GymWorkout) -> WorkoutView:
     )
 
 
-def _set_view(row: GymSet) -> SetView:
+def _set_view(row: GymSet | gym.SetEntry) -> SetView:
     return SetView(
         category=row.category,
         exercise=row.exercise,
@@ -157,7 +175,7 @@ def _set_view(row: GymSet) -> SetView:
         reps=row.reps,
         weight_kg=row.weight_kg,
         duration_s=row.duration_s,
-        source=row.source,
+        source=row.source if isinstance(row, GymSet) else FROM_PERSON,
     )
 
 
@@ -251,6 +269,34 @@ async def workouts(
 ) -> WorkoutsResponse:
     rows = await gym.recent(session, user_id=user.id, limit=limit + 1, before=before)
     return WorkoutsResponse(workouts=[_view(row) for row in rows[:limit]], more=len(rows) > limit)
+
+
+@router.get("/gym/next", response_model=NextSession | None)
+async def next_session(user: CurrentUserDep, session: SessionDep) -> NextSession | None:
+    """What to do next time, from the sessions this person repeats. None without any."""
+    rows = await gym.recent(session, user_id=user.id, limit=ROUTINE_SESSIONS)
+    plan = coming.plan(
+        [
+            coming.Session(row.id, row.performed_on, [gym.SetEntry.of(s) for s in row.sets])
+            for row in rows
+        ],
+        clock.today(user.timezone),
+    )
+    if plan is None:
+        return None
+    return NextSession(
+        like=plan.like.id,
+        like_date=plan.like.day,
+        turns=plan.turns,
+        exercises=[
+            NextExercise(
+                label=catalogue.label_for(e.category, e.exercise),
+                sets=[_set_view(s) for s in e.sets],
+                why=e.why,
+            )
+            for e in plan.exercises
+        ],
+    )
 
 
 @router.get("/gym/exercises", response_model=list[ExerciseView])

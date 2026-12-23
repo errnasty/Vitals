@@ -26,6 +26,7 @@ from vitals.api.routers import (
     health,
     insights,
     internal,
+    training,
     uploads,
 )
 from vitals.auth.errors import AuthError
@@ -114,6 +115,7 @@ def create_app() -> FastAPI:
     app.include_router(apple.router)
     app.include_router(about.router)
     app.include_router(gym.router)
+    app.include_router(training.router)
     app.include_router(internal.router)
     return app
 

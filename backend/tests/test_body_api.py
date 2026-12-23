@@ -789,7 +789,10 @@ async def test_a_gym_session_is_measured_against_the_last_one(
         before = await log(5, [*sets((60, 5), (60, 5)), plank])
         now = await log(1, [*sets((62.5, 5), (62.5, 4)), {**plank, "duration_s": 75}])
         first = (await http.get(f"/gym/workouts/{before}", headers=ME)).json()["exercises"]
-        bench, hold = (await http.get(f"/gym/workouts/{now}", headers=ME)).json()["exercises"]
+        latest = (await http.get(f"/gym/workouts/{now}", headers=ME)).json()
+        bench, hold = latest["exercises"]
+        odd = await log(3, [{"category": "UNKNOWN", "exercise": None, "reps": 9}])
+        unnamed = (await http.get(f"/gym/workouts/{odd}", headers=ME)).json()["muscles"]
 
     assert (bench["best"], bench["one_rep_max_kg"], bench["volume_kg"]) == (
         "62.5 kg × 5",
@@ -799,6 +802,14 @@ async def test_a_gym_session_is_measured_against_the_last_one(
     assert bench["last"]["workout_id"] == before and bench["last"]["best"] == "60 kg × 5"
     assert (bench["change"], bench["improved"], bench["record"]) == ("+2.5 kg", True, False)
     assert (hold["best"], hold["change"], hold["record"]) == ("75 sec", "+15 sec", True)
+    # Each exercise's muscles, and the session's: one that is mainly worked isn't also helping.
+    assert (bench["main"], hold["also"]) == (["chest"], ["obliques", "shoulders"])
+    assert latest["muscles"] == {
+        "main": ["chest", "abs"],
+        "also": ["shoulders", "triceps", "obliques"],
+        "unknown": 0,
+    }
+    assert unnamed == {"main": [], "also": [], "unknown": 1}
     # A first plank beats nothing, and lifting less than before is not an improvement.
     assert first[1]["last"] is None and not first[1]["record"]
     assert (first[0]["change"], first[0]["improved"]) == ("−10 kg", False)

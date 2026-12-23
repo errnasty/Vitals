@@ -24,6 +24,9 @@ What the Doppelgänger app reads from this service, and the rules behind the two
 - Deleting a recorded workout hides it, so the next sync does not bring it back.
 - Dumbbell lifts are entered as the weight of one.
 
+- `gym/catalogue.py` says which muscles each exercise is for and which it also uses. A session's
+  `muscles` puts them together; sets of an exercise the watch couldn't name are counted apart.
+
 ## The stats
 
 The calibration lives in `stats/compute.py` as named constants. It knows nothing about age or sex.

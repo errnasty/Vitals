@@ -10,7 +10,7 @@ a multiple of bodyweight have one: a curl or a leg press tells you little about 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 SQUAT = "squat"
 HINGE = "hinge"
@@ -173,11 +173,99 @@ _CATEGORY_PART: dict[str, Part] = {
 _NAME_PART: dict[str, Part] = {"LEG_EXTENSIONS": "legs", "FACE_PULL": "shoulders"}
 
 
+def _category(category: str | None, name: str | None) -> str | None:
+    if category is None or category == "UNKNOWN":
+        known = BY_NAME.get(name) if name else None
+        return known.category if known else None
+    return category
+
+
 def part_of(category: str | None, name: str | None) -> Part | None:
     """The part an exercise mainly trains. None when the watch didn't recognise it."""
     if name in _NAME_PART:
         return _NAME_PART[name]
-    if category is None or category == "UNKNOWN":
-        known = BY_NAME.get(name) if name else None
-        category = known.category if known else None
+    category = _category(category, name)
     return _CATEGORY_PART.get(category) if category else None
+
+
+# ── the muscles it works ────────────────────────────────────────────────────────
+
+Muscle = Literal[
+    "chest",
+    "shoulders",
+    "biceps",
+    "triceps",
+    "forearms",
+    "abs",
+    "obliques",
+    "traps",
+    "lats",
+    "lower_back",
+    "glutes",
+    "quads",
+    "hamstrings",
+    "adductors",
+    "calves",
+]
+
+MUSCLES: tuple[Muscle, ...] = get_args(Muscle)
+
+
+@dataclass(frozen=True, slots=True)
+class Worked:
+    """The muscles an exercise is done for, and those that help."""
+
+    main: tuple[Muscle, ...]
+    also: tuple[Muscle, ...] = ()
+
+
+# By category, as for the parts. What works everything is left out here too.
+_CATEGORY_MUSCLES: dict[str, Worked] = {
+    "BENCH_PRESS": Worked(("chest",), ("triceps", "shoulders")),
+    "FLYE": Worked(("chest",), ("shoulders",)),
+    "PUSH_UP": Worked(("chest",), ("triceps", "shoulders", "abs")),
+    "LATERAL_RAISE": Worked(("shoulders",), ("traps",)),
+    "SHOULDER_PRESS": Worked(("shoulders",), ("triceps", "traps")),
+    "SHOULDER_STABILITY": Worked(("shoulders",), ("traps",)),
+    "CURL": Worked(("biceps",), ("forearms",)),
+    "TRICEPS_EXTENSION": Worked(("triceps",)),
+    "CARRY": Worked(("forearms", "abs"), ("traps", "obliques")),
+    "CHOP": Worked(("obliques",), ("abs", "shoulders")),
+    "CORE": Worked(("abs",), ("obliques",)),
+    "CRUNCH": Worked(("abs",), ("obliques",)),
+    "LEG_RAISE": Worked(("abs",), ("obliques",)),
+    "PLANK": Worked(("abs",), ("obliques", "shoulders")),
+    "SIT_UP": Worked(("abs",), ("obliques",)),
+    "HYPEREXTENSION": Worked(("lower_back",), ("glutes", "hamstrings")),
+    "PULL_UP": Worked(("lats",), ("biceps", "forearms", "traps")),
+    "ROW": Worked(("lats", "traps"), ("biceps", "forearms", "shoulders")),
+    "SHRUG": Worked(("traps",), ("forearms",)),
+    "CALF_RAISE": Worked(("calves",)),
+    "DEADLIFT": Worked(("glutes", "hamstrings", "lower_back"), ("quads", "traps", "forearms")),
+    "HIP_RAISE": Worked(("glutes",), ("hamstrings",)),
+    "HIP_STABILITY": Worked(("glutes",), ("adductors", "abs")),
+    "HIP_SWING": Worked(("glutes", "hamstrings"), ("lower_back", "shoulders")),
+    "LEG_CURL": Worked(("hamstrings",), ("calves",)),
+    "LUNGE": Worked(("quads", "glutes"), ("hamstrings", "adductors")),
+    "OLYMPIC_LIFT": Worked(("glutes", "quads"), ("hamstrings", "traps", "shoulders")),
+    "PLYO": Worked(("quads", "glutes"), ("hamstrings", "calves")),
+    "SLED": Worked(("quads", "glutes"), ("hamstrings", "calves")),
+    "SQUAT": Worked(("quads", "glutes"), ("hamstrings", "adductors", "lower_back")),
+}
+_NAME_MUSCLES: dict[str, Worked] = {
+    "LEG_EXTENSIONS": Worked(("quads",)),
+    "FACE_PULL": Worked(("shoulders", "traps"), ("biceps",)),
+    "LEG_PRESS": Worked(("quads",), ("glutes", "hamstrings")),
+    "ROMANIAN_DEADLIFT": Worked(("hamstrings", "glutes"), ("lower_back", "forearms")),
+    "SUMO_DEADLIFT": Worked(("glutes", "hamstrings", "adductors"), ("quads", "lower_back")),
+    "DUMBBELL_HAMMER_CURL": Worked(("biceps", "forearms")),
+    "BODY_WEIGHT_DIP": Worked(("triceps", "chest"), ("shoulders",)),
+}
+
+
+def muscles_of(category: str | None, name: str | None) -> Worked | None:
+    """What an exercise works. None when the watch didn't recognise it."""
+    if name in _NAME_MUSCLES:
+        return _NAME_MUSCLES[name]
+    category = _category(category, name)
+    return _CATEGORY_MUSCLES.get(category) if category else None

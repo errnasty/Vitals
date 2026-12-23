@@ -275,27 +275,6 @@ async def test_explain_404s_for_a_day_with_no_score(
     assert response.status_code == 404
 
 
-async def test_trends_returns_the_score_and_the_series_behind_it(
-    client: ClientFactory, pg_session: AsyncSession
-) -> None:
-    await _seed(pg_session)
-
-    async with client() as http:
-        body = (await http.get("/trends?days=14", headers=_auth())).json()
-
-    assert body["days"] == 14
-    assert len(body["score"]) == 14
-    labels = {series["metric"]: series for series in body["series"]}
-    assert labels[gold.CTL]["label"] == "Fitness"
-    assert labels[gold.VO2MAX_TREND]["latest"] == "52.7 ml/kg/min"
-
-
-async def test_trends_refuses_an_absurd_window(client: ClientFactory) -> None:
-    async with client() as http:
-        response = await http.get("/trends?days=9999", headers=_auth())
-    assert response.status_code == 422
-
-
 # ── the daily brief ─────────────────────────────────────────────────────────────
 
 

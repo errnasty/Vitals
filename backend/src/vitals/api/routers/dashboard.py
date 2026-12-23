@@ -49,10 +49,8 @@ from vitals.sources.garmin import SOURCE as GARMIN
 router = APIRouter(tags=["dashboard"])
 
 TREND_DAYS = 14
-MAX_TREND_DAYS = 365
 
 DayQuery = Annotated[date | None, Query(description="Defaults to the most recent scored day")]
-DaysQuery = Annotated[int, Query(ge=7, le=MAX_TREND_DAYS)]
 
 
 class ScoreView(BaseModel):
@@ -146,19 +144,6 @@ class ExplainResponse(BaseModel):
 class SeriesPoint(BaseModel):
     date: date
     value: float
-
-
-class SeriesView(BaseModel):
-    metric: str
-    label: str
-    latest: str
-    points: list[SeriesPoint]
-
-
-class TrendsResponse(BaseModel):
-    days: int
-    score: list[SeriesPoint]
-    series: list[SeriesView]
 
 
 # ── reading helpers ─────────────────────────────────────────────────────────────
@@ -443,66 +428,4 @@ async def explain(
         score=_score_view(row),
         pillars=await _pillar_views(session, user.id, row.calendar_date),
         contributions=contributions,
-    )
-
-
-# The series the Trends screen draws, with the label it draws them under.
-TREND_SERIES: tuple[tuple[str, str], ...] = (
-    (gold.CTL, "Fitness"),
-    (gold.SLEEP_DURATION_7D, "Sleep"),
-    (gold.HRV_BASELINE, "HRV baseline"),
-    (gold.VO2MAX_TREND, "VO₂max"),
-    (gold.WEIGHT_TREND, "Weight"),
-    (gold.STEPS_7D, "Steps"),
-)
-
-
-@router.get("/trends", response_model=TrendsResponse)
-async def trends(
-    user: CurrentUserDep,
-    session: SessionDep,
-    days: DaysQuery = 90,
-) -> TrendsResponse:
-    """The long view: the score, and the derived series worth watching behind it."""
-    row = await _score_row(session, user.id, None)
-    end = row.calendar_date if row is not None else date.today()
-    start = end - timedelta(days=days)
-
-    rows = (
-        await session.execute(
-            select(
-                DerivedDaily.metric,
-                DerivedDaily.calendar_date,
-                DerivedDaily.value,
-                DerivedDaily.unit,
-            )
-            .where(
-                DerivedDaily.user_id == user.id,
-                DerivedDaily.metric.in_([metric for metric, _ in TREND_SERIES]),
-                DerivedDaily.calendar_date > start,
-                DerivedDaily.calendar_date <= end,
-            )
-            .order_by(DerivedDaily.calendar_date)
-        )
-    ).all()
-
-    grouped: dict[str, list[tuple[date, float, str]]] = {}
-    for metric, day, value, unit in rows:
-        grouped.setdefault(metric, []).append((day, value, unit))
-
-    series = [
-        SeriesView(
-            metric=metric,
-            label=label,
-            latest=fmt.metric(grouped[metric][-1][1], grouped[metric][-1][2]),
-            points=[SeriesPoint(date=day, value=value) for day, value, _ in grouped[metric]],
-        )
-        for metric, label in TREND_SERIES
-        if grouped.get(metric)
-    ]
-
-    return TrendsResponse(
-        days=days,
-        score=await _score_series(session, user.id, days=days, end=end),
-        series=series,
     )

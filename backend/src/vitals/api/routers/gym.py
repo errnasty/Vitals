@@ -91,12 +91,25 @@ class ExerciseReport(BaseModel):
     improved: bool
     # Better than every earlier workout, of which there is at least one.
     record: bool
+    # What it is done for, and what helps. Empty when the watch didn't recognise it.
+    main: list[catalogue.Muscle]
+    also: list[catalogue.Muscle]
+
+
+class Muscles(BaseModel):
+    """What a whole session worked, from the head down. A muscle is in one list only."""
+
+    main: list[catalogue.Muscle]
+    also: list[catalogue.Muscle]
+    # Sets of an exercise nobody has named, so they count towards nothing.
+    unknown: int
 
 
 class WorkoutDetail(WorkoutView):
     # The watch's recording of this session.
     activity_id: str | None
     exercises: list[ExerciseReport]
+    muscles: Muscles
 
 
 class WorkoutsResponse(BaseModel):
@@ -254,6 +267,7 @@ def _reports(
         lifted = best is not None and _worth(best)[0] == 3
         last = _best(s for w, s in past if w.id == past[0][0].id) if past else None
         ever = _best(s for _, s in past)
+        worked = catalogue.muscles_of(category, name) or catalogue.Worked(())
         reports.append(
             ExerciseReport(
                 label=catalogue.label_for(category, name),
@@ -271,9 +285,21 @@ def _reports(
                 change=_change(best, last) if best and last else None,
                 improved=bool(best and last and _worth(best) > _worth(last)),
                 record=bool(best and ever and _worth(best) > _worth(ever)),
+                main=list(worked.main),
+                also=list(worked.also),
             )
         )
     return reports
+
+
+def _muscles(reports: Sequence[ExerciseReport]) -> Muscles:
+    main = {muscle for report in reports for muscle in report.main}
+    also = {muscle for report in reports for muscle in report.also} - main
+    return Muscles(
+        main=[m for m in catalogue.MUSCLES if m in main],
+        also=[m for m in catalogue.MUSCLES if m in also],
+        unknown=sum(len(report.sets) for report in reports if not report.main),
+    )
 
 
 @router.get("/gym/workouts", response_model=WorkoutsResponse)
@@ -410,10 +436,12 @@ async def read_one(
     workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep
 ) -> WorkoutDetail:
     workout = await _mine(session, user.id, workout_id)
+    reports = _reports(workout, await gym.earlier_sets(session, workout))
     return WorkoutDetail(
         **_view(workout).model_dump(),
         activity_id=workout.activity_external_id,
-        exercises=_reports(workout, await gym.earlier_sets(session, workout)),
+        exercises=reports,
+        muscles=_muscles(reports),
     )
 
 

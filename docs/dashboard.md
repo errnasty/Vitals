@@ -5,7 +5,7 @@ Three screens, rendered on the server, drawn entirely with the design system.
 ```
 Today      the score, its four pillars, and the measurements behind them
 Breakdown  the waterfall: every contribution and the points it is worth
-Trends     the score over a window, and the derived series behind it
+Trends     what has changed over a window, said first and then drawn
 ```
 
 ## The boundary this phase had to respect
@@ -32,7 +32,7 @@ Python — the API rounds what it sends — not a `.toFixed()` in a component.
 |---|---|
 | `GET /today` | score, pillars, headline measurements, a fortnight of trend |
 | `GET /score/explain` | the day's full waterfall, biggest contribution first |
-| `GET /trends?days=` | the score series plus six derived series |
+| `GET /trends?days=` | what stands out, training by week, and each measure with its change |
 
 Not one endpoint per table. A phone on a train pays for round trips, and the Today view
 needs four tables' worth of data — which is one query plan here and four waterfalls of
@@ -71,6 +71,11 @@ The score renders as **bars up to a month** — each one a readable day against 
 0–100 scale — and as a **line beyond that**. Ninety bars on a phone is a picket fence,
 and past a month the shape of the season is what the screen is for. Everything on
 Trends is auto-scaled, because those series have no meaningful zero.
+
+A line on Trends always comes with a sentence. Most measures are averaged over a week first,
+then compared with the start of the window, and a change smaller than that measure's usual wobble
+is reported as "about the same". `tone` says whether the change is welcome (`good`), worth
+watching (`watch`) or neither. The wording and the thresholds are in `api/trends.py`.
 
 ## Running it
 

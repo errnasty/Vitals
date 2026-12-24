@@ -246,6 +246,19 @@ async def delete(session: AsyncSession, workout: GymWorkout) -> None:
     await session.commit()
 
 
+async def restore(
+    session: AsyncSession, *, user_id: uuid.UUID, workout_id: uuid.UUID
+) -> GymWorkout | None:
+    """Puts back a watch's session that `delete` took out. A typed one is gone for good."""
+    row: GymWorkout | None = await session.scalar(
+        select(GymWorkout).where(GymWorkout.id == workout_id, GymWorkout.user_id == user_id)
+    )
+    if row is not None and row.hidden:
+        row.hidden = False
+        await session.commit()
+    return row
+
+
 async def last_used(session: AsyncSession, *, user_id: uuid.UUID) -> dict[str, GymSet]:
     """The most recent weighted set of each exercise, to pre-fill the next one."""
     rows = await session.scalars(

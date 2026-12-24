@@ -468,6 +468,13 @@ async def remove(workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDe
     await gym.delete(session, await _mine(session, user.id, workout_id))
 
 
+@router.post("/gym/workouts/{workout_id}/restore", status_code=status.HTTP_204_NO_CONTENT)
+async def restore(workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep) -> None:
+    """Undoes a delete, for a session that came from a watch."""
+    if await gym.restore(session, user_id=user.id, workout_id=workout_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such workout")
+
+
 # ── today, on demand ────────────────────────────────────────────────────────────
 
 

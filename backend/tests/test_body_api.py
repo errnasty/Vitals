@@ -226,6 +226,12 @@ async def test_a_session_deleted_from_the_watch_is_not_counted(
         assert (await http.get("/gym/trained", headers=ME)).json()["parts"]["chest"] == 2
         await http.delete(f"/gym/workouts/{draft['id']}", headers=ME)
         assert (await http.get("/gym/trained", headers=ME)).json() is None
+        # Only its owner can put it back.
+        path = f"/gym/workouts/{draft['id']}/restore"
+        assert (await http.post(path, headers=OTHER)).status_code == 404
+        assert await _log(http) == []
+        assert (await http.post(path, headers=ME)).status_code == 204
+        assert (await _log(http))[0] == draft
 
 
 async def test_the_watch_makes_a_draft_and_keeps_it_current(

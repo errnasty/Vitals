@@ -16,6 +16,7 @@ What the Doppelgänger app reads from this service, and the rules behind the two
 | `POST /sync/today` | Fetch today's activities now, at most once per 10 minutes |
 | `GET/PUT /body/settings` | Timezone, race goal, bodyweight |
 | `GET /internal/users/{id}/stats`, `/activities` | The app's nightly job, with `X-Service-Key` |
+| `GET /internal/users/{id}/morning`, `POST .../sync/today` | The messages the app sends to phones, with the same key |
 
 ## Gym log
 

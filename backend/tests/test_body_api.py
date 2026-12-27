@@ -30,6 +30,7 @@ from vitals.db.models import (
     RawPayload,
     SourceConnection,
     UserGoal,
+    VitalsScore,
 )
 from vitals.db.session import get_session
 from vitals.gym.log import import_garmin
@@ -949,6 +950,40 @@ async def test_the_night_job_needs_its_key(client: ClientFactory, user: AppUser)
         assert (await http.get(path, headers=key)).status_code == 200
         nobody = f"/internal/users/{uuid.uuid4()}/activities"
         assert (await http.get(nobody, headers=key)).status_code == 404
+
+
+async def test_the_app_asks_for_the_morning_and_for_anything_new(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    base, key = f"/internal/users/{USER_ID}", {"X-Service-Key": SERVICE_KEY}
+
+    def score(owner: uuid.UUID, ago: int, value: float) -> VitalsScore:
+        return VitalsScore(
+            user_id=owner,
+            calendar_date=TODAY - timedelta(days=ago),
+            score=value,
+            coverage=1,
+            trusted=True,
+        )
+
+    pg_session.add_all([score(USER_ID, 1, 40), score(OTHER_ID, 0, 99)])
+    await pg_session.commit()
+    async with client(VITALS_SERVICE_KEY=SERVICE_KEY) as http:
+        assert (await http.get(f"{base}/morning", headers=ME)).status_code == 401
+        assert (await http.post(f"{base}/sync/today", headers=ME)).status_code == 401
+        before = (await http.get(f"{base}/morning", headers=key)).json()
+        assert before == {
+            "date": TODAY.isoformat(),
+            "readiness": None,
+            "readiness_coming": True,
+            "planned": None,
+        }
+        pg_session.add(score(USER_ID, 0, 81.6))
+        await pg_session.commit()
+        after = (await http.get(f"{base}/morning", headers=key)).json()
+        assert (after["readiness"], after["readiness_coming"]) == (82, False)
+        looked = (await http.post(f"{base}/sync/today", headers=key)).json()
+        assert looked["state"] == "not_connected"
 
 
 async def test_deleting_my_account_takes_everything_of_mine_only(

@@ -13,13 +13,13 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Annotated
 
-from fastapi import Depends
+from fastapi import Depends, Header
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals.auth.claims import Principal
 from vitals.auth.errors import MissingCredentials
-from vitals.auth.policy import check_allowed, local_bypass_principal
+from vitals.auth.policy import check_allowed, is_service_key, local_bypass_principal
 from vitals.auth.users import sync_user
 from vitals.auth.verifier import TokenVerifier
 from vitals.config import Settings, get_settings
@@ -41,7 +41,11 @@ def get_verifier() -> TokenVerifier:
     return TokenVerifier(get_settings())
 
 
-async def current_principal(credentials: BearerDep, settings: SettingsDep) -> Principal:
+async def current_principal(
+    credentials: BearerDep,
+    settings: SettingsDep,
+    service_key: Annotated[str | None, Header(alias="X-Service-Key")] = None,
+) -> Principal:
     if settings.auth_disabled and settings.is_local:
         return local_bypass_principal()
 
@@ -49,7 +53,7 @@ async def current_principal(credentials: BearerDep, settings: SettingsDep) -> Pr
         raise MissingCredentials("expected an 'Authorization: Bearer <token>' header")
 
     principal = await get_verifier().verify(credentials.credentials)
-    check_allowed(settings, principal)
+    check_allowed(settings, principal, vouched=is_service_key(settings, service_key))
     return principal
 
 

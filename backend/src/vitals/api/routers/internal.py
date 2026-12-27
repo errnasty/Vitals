@@ -9,7 +9,6 @@ until `VITALS_SERVICE_KEY` is set.
 
 from __future__ import annotations
 
-import hmac
 import uuid
 from datetime import date
 from typing import Annotated
@@ -25,18 +24,17 @@ from vitals.api.routers.body import (
     activity_range,
     stats_for,
 )
+from vitals.auth.policy import MIN_SERVICE_KEY, is_service_key
 from vitals.db.models import AppUser
-
-MIN_KEY = 32
 
 
 def _check_key(
     settings: SettingsDep, key: Annotated[str | None, Header(alias="X-Service-Key")] = None
 ) -> None:
     expected = settings.service_key
-    if not expected or len(expected) < MIN_KEY:
+    if not expected or len(expected) < MIN_SERVICE_KEY:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
-    if key is None or not hmac.compare_digest(key.encode(), expected.encode()):
+    if not is_service_key(settings, key):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "bad service key")
 
 

@@ -9,6 +9,7 @@ check lives here, in this repository, reviewable and covered by tests.
 
 from __future__ import annotations
 
+import hmac
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -50,8 +51,26 @@ def assert_auth_ready(settings: Settings) -> None:
         )
 
 
-def check_allowed(settings: Settings, principal: Principal) -> None:
-    """Reject an authentic token belonging to someone who is not you."""
+MIN_SERVICE_KEY = 32
+
+
+def is_service_key(settings: Settings, key: str | None) -> bool:
+    """Whether `key` is the one shared with the app. Never true while none is set."""
+    expected = settings.service_key
+    if not expected or len(expected) < MIN_SERVICE_KEY or key is None:
+        return False
+    return hmac.compare_digest(key.encode(), expected.encode())
+
+
+def check_allowed(settings: Settings, principal: Principal, *, vouched: bool = False) -> None:
+    """Reject an authentic token belonging to someone who was not let in.
+
+    `vouched` is for a token the app passed on along with the service key. The app
+    keeps the full list of people, which the owner changes there, and only passes on
+    those who are on it. The token still says whose data it is.
+    """
+    if vouched and principal.email is not None:
+        return
     if not settings.allowed_emails:
         return  # Only reachable locally: `assert_auth_ready` blocks this elsewhere.
     if principal.email is None or principal.email.lower() not in settings.allowed_emails:

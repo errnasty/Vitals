@@ -33,6 +33,40 @@ async def test_other_accounts_are_rejected() -> None:
         check_allowed(local_settings(allowed_emails=[EMAIL]), principal)
 
 
+KEY = "k" * 32
+
+
+@pytest.mark.parametrize(
+    ("expected", "sent", "in_"),
+    [
+        (KEY, KEY, True),
+        (KEY, "x" * 32, False),
+        (KEY, None, False),
+        (None, None, False),
+        ("k", "k", False),
+    ],
+)
+async def test_the_app_can_vouch_for_someone_with_the_service_key(
+    monkeypatch: pytest.MonkeyPatch, expected: str | None, sent: str | None, in_: bool
+) -> None:
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from tests.support import hs256
+    from vitals.api import deps
+
+    settings = local_settings(allowed_emails=[EMAIL], service_key=expected)
+    monkeypatch.setattr(deps, "get_verifier", lambda: TokenVerifier(settings))
+    bearer = HTTPAuthorizationCredentials(
+        scheme="Bearer", credentials=hs256(email="friend@example.com")
+    )
+    if in_:
+        principal = await deps.current_principal(bearer, settings, sent)
+        assert principal.email == "friend@example.com"
+    else:
+        with pytest.raises(NotAllowed):
+            await deps.current_principal(bearer, settings, sent)
+
+
 async def test_token_without_an_email_is_rejected_when_an_allowlist_exists() -> None:
     principal = await _principal(email=None)
     with pytest.raises(NotAllowed):

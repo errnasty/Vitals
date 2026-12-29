@@ -26,9 +26,11 @@ from vitals.api.routers import (
     health,
     insights,
     internal,
+    race,
     training,
     trends,
     uploads,
+    year,
 )
 from vitals.auth.errors import AuthError
 from vitals.auth.policy import assert_auth_ready
@@ -119,6 +121,8 @@ def create_app() -> FastAPI:
     app.include_router(training.router)
     app.include_router(trends.router)
     app.include_router(internal.router)
+    app.include_router(race.router)
+    app.include_router(year.router)
     return app
 
 

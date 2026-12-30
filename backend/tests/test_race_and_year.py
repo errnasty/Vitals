@@ -109,7 +109,16 @@ async def test_a_year_adds_up(
                         exercise="BARBELL_BENCH_PRESS",
                         reps=6,
                         weight_kg=weight,
-                    )
+                    ),
+                    # One of a pair, so 200 kg between them.
+                    GymSet(
+                        user_id=USER_ID,
+                        position=1,
+                        category="SHOULDER_PRESS",
+                        exercise="DUMBBELL_SHOULDER_PRESS",
+                        reps=10,
+                        weight_kg=10,
+                    ),
                 ],
             )
         )
@@ -120,7 +129,7 @@ async def test_a_year_adds_up(
     assert (body["activities"], body["active_days"], body["gym_sessions"]) == (2, 1, 2)
     assert body["kinds"][0]["distance_m"] == 29000
     assert body["longest_run"]["distance"] == "21.0 km"
-    assert body["lifted_kg"] == 795
+    assert body["lifted_kg"] == 795 + 400
     lift = body["lifts"][0]
     assert (lift["weight_kg"], lift["date"], lift["gained_kg"]) == (72.5, f"{year}-11-05", 12.5)
     assert (empty["activities"], empty["longest_run"], empty["lifts"]) == (0, None, [])

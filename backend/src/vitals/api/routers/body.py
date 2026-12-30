@@ -15,7 +15,9 @@ from vitals import clock
 from vitals.api import format as fmt
 from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.db.models import Activity, AppUser, UserGoal
+from vitals.gym import log as gym
 from vitals.gym.catalogue import PATTERN_LABELS
+from vitals.sources.garmin.endpoints import STRENGTH_TYPES
 from vitals.stats.compute import Stat
 from vitals.stats.load import RACES, Inputs, load
 
@@ -201,6 +203,8 @@ class ActivityView(BaseModel):
     duration: str
     distance: str | None
     avg_hr: str | None
+    # All the weight moved in a gym session. Only the log looks it up.
+    volume_kg: int | None = None
 
 
 class ActivitiesResponse(BaseModel):
@@ -311,8 +315,16 @@ async def activity_log(
     rows = list(
         await session.scalars(statement.order_by(Activity.started_at.desc()).limit(limit + 1))
     )
+    page = [activity_view(row, user.timezone) for row in rows[:limit]]
+    lifted = await gym.volumes(
+        session,
+        user_id=user.id,
+        activity_ids=[a.id for a in page if a.type in STRENGTH_TYPES],
+    )
+    for view in page:
+        view.volume_kg = lifted.get(view.id)
     return ActivityLogResponse(
-        activities=[activity_view(row, user.timezone) for row in rows[:limit]],
+        activities=page,
         more=len(rows) > limit,
         types=[ActivityType(type=t, label=type_label(t), count=n) for t, n in counts],
     )

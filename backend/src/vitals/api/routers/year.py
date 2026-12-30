@@ -14,6 +14,7 @@ from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.api.routers.body import ActivityView, activity_view, seconds_of, type_label
 from vitals.db.models import Activity, GymSet, GymWorkout
 from vitals.gym import catalogue
+from vitals.gym import log as gym
 
 router = APIRouter(tags=["year"])
 
@@ -136,6 +137,6 @@ async def year(
             else None
         ),
         gym_sessions=len({s[0] for s in sets}),
-        lifted_kg=round(sum((s[5] or 0) * (s[4] or 0) for s in sets)),
+        lifted_kg=round(sum(gym.lifted(s[2], s[3], s[5] or 0, s[4] or 0) for s in sets)),
         lifts=[best(label) for label in sorted(lifts, key=lambda x: -len(lifts[x]))[:MOST_LIFTS]],
     )

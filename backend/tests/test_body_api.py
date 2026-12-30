@@ -524,6 +524,21 @@ async def test_the_activity_log_pages_through_every_type(
     assert none["activities"] == [] and none["types"] == []
 
 
+async def test_the_log_says_how_much_a_gym_session_lifted(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    await _session_on_watch(pg_session)
+    async with client() as http:
+        await import_garmin(pg_session, user_id=USER_ID)
+        rows = (await http.get("/activities/log", headers=ME)).json()["activities"]
+        (gym,) = await _log(http)
+        known = (await http.get("/gym/exercises", headers=ME)).json()
+    # 50 and 55 kg, five times each.
+    assert [a["volume_kg"] for a in rows] == [525] == [gym["volume_kg"]]
+    pairs = {e["exercise"] for e in known if e["pair"]}
+    assert "DUMBBELL_BENCH_PRESS" in pairs and "BARBELL_BENCH_PRESS" not in pairs
+
+
 async def test_strength_time_is_the_session_not_the_gps(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:

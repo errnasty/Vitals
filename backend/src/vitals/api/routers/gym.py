@@ -122,6 +122,8 @@ class ExerciseView(BaseModel):
     exercise: str
     label: str
     bodyweight: bool
+    # Entered as the weight of one dumbbell, and both are lifted.
+    pair: bool
     last_reps: int | None = None
     last_weight_kg: float | None = None
 
@@ -171,15 +173,6 @@ class WorkoutInput(BaseModel):
         return self
 
 
-def _volume(sets: Iterable[GymSet]) -> int:
-    volume = 0.0
-    for row in sets:
-        exercise = catalogue.find(row.category, row.exercise)
-        hands = 2 if exercise is not None and exercise.pair else 1
-        volume += (row.weight_kg or 0) * (row.reps or 0) * hands
-    return round(volume)
-
-
 def _view(workout: GymWorkout) -> WorkoutView:
     return WorkoutView(
         id=workout.id,
@@ -191,7 +184,7 @@ def _view(workout: GymWorkout) -> WorkoutView:
         and not workout.activity_external_id.startswith(FILE_SOURCE),
         reviewed=workout.reviewed,
         sets=[_set_view(row) for row in workout.sets],
-        volume_kg=_volume(workout.sets),
+        volume_kg=gym.volume(workout.sets),
     )
 
 
@@ -272,7 +265,7 @@ def _reports(
             ExerciseReport(
                 label=catalogue.label_for(category, name),
                 sets=[_set_view(row) for row in sets],
-                volume_kg=_volume(sets),
+                volume_kg=gym.volume(sets),
                 best=_said(best) if best else None,
                 one_rep_max_kg=round(_worth(best)[1], 1)
                 if best and lifted and (best.reps or 0) > 1
@@ -380,13 +373,20 @@ async def exercises(user: CurrentUserDep, session: SessionDep) -> list[ExerciseV
             exercise=name,
             label=catalogue.label_for(row.category, name),
             bodyweight=bool((known := catalogue.BY_NAME.get(name)) and known.bodyweight),
+            pair=bool(known and known.pair),
             last_reps=row.reps,
             last_weight_kg=row.weight_kg,
         )
         for name, row in used.items()
     ]
     rest = [
-        ExerciseView(category=e.category, exercise=e.name, label=e.label, bodyweight=e.bodyweight)
+        ExerciseView(
+            category=e.category,
+            exercise=e.name,
+            label=e.label,
+            bodyweight=e.bodyweight,
+            pair=e.pair,
+        )
         for e in catalogue.CATALOGUE
         if e.name not in used
     ]

@@ -11,7 +11,7 @@ Three rules hold everywhere here:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vitals import clock
 from vitals.db.models import Activity, AppUser, ExerciseSet, GymSet, GymWorkout
 from vitals.db.models.gym import FROM_GARMIN, FROM_PERSON
+from vitals.gym import catalogue
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
 
 # How far apart a hand-logged workout and a recorded one may be and still be the same.
@@ -218,6 +219,35 @@ async def get(
         )
     )
     return row
+
+
+def lifted(category: str | None, exercise: str | None, weight: float, reps: int) -> float:
+    """What one set comes to: its weight, times its reps, times two for a pair of dumbbells."""
+    known = catalogue.find(category, exercise)
+    return weight * reps * (2 if known is not None and known.pair else 1)
+
+
+def volume(sets: Iterable[GymSet]) -> int:
+    """All the weight moved, in kg. A set without a weight adds nothing."""
+    return round(sum(lifted(s.category, s.exercise, s.weight_kg or 0, s.reps or 0) for s in sets))
+
+
+async def volumes(
+    session: AsyncSession, *, user_id: uuid.UUID, activity_ids: Sequence[str]
+) -> dict[str, int]:
+    """The same, for the recorded sessions among these activities that have any."""
+    rows = await session.scalars(
+        select(GymWorkout).where(
+            GymWorkout.user_id == user_id,
+            GymWorkout.hidden.is_(False),
+            GymWorkout.activity_external_id.in_(activity_ids),
+        )
+    )
+    return {
+        w.activity_external_id: total
+        for w in rows
+        if w.activity_external_id and (total := volume(w.sets))
+    }
 
 
 async def recent(

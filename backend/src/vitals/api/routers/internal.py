@@ -28,6 +28,7 @@ from vitals.api.routers.body import (
     activity_range,
     stats_for,
 )
+from vitals.api.routers.garmin import StatusResponse, connection_status
 from vitals.api.routers.gym import TodaySync, sync_today
 from vitals.api.routers.planning import PlanningResponse, planning
 from vitals.api.routers.training import PlannedView, training_plan
@@ -63,6 +64,12 @@ AccountDep = Annotated[AppUser, Depends(_account)]
 @router.get("/stats", response_model=StatsResponse)
 async def stats(user: AccountDep, session: SessionDep) -> StatsResponse:
     return await stats_for(session, user)
+
+
+@router.get("/garmin/status", response_model=StatusResponse)
+async def garmin_status(user: AccountDep, session: SessionDep) -> StatusResponse:
+    """For the app's owner, who is only told that something stopped working."""
+    return await connection_status(user, session)
 
 
 @router.get("/activities", response_model=ActivitiesResponse)

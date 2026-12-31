@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -997,6 +998,20 @@ async def test_the_night_job_needs_its_key(client: ClientFactory, user: AppUser)
         assert (await http.get(path, headers=key)).status_code == 200
         nobody = f"/internal/users/{uuid.uuid4()}/activities"
         assert (await http.get(nobody, headers=key)).status_code == 404
+
+
+async def test_whether_a_watch_still_syncs_needs_the_service_key(
+    client: ClientFactory, user: AppUser
+) -> None:
+    path = f"/internal/users/{USER_ID}/garmin/status"
+    keys = {
+        "VITALS_SERVICE_KEY": SERVICE_KEY,
+        "VITALS_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    }
+    async with client(**keys) as http:
+        assert (await http.get(path, headers=ME)).status_code == 401
+        found = await http.get(path, headers={"X-Service-Key": SERVICE_KEY})
+        assert (found.status_code, found.json()["state"]) == (200, "disconnected")
 
 
 async def test_the_app_asks_for_the_morning_and_for_anything_new(

@@ -53,6 +53,8 @@ class SetView(BaseModel):
     reps: int | None
     weight_kg: float | None
     duration_s: float | None
+    # How long they rested before the next set of it, by the watch. Only in one workout's detail.
+    rest_s: int | None = None
     source: str
 
 
@@ -189,7 +191,7 @@ def _view(workout: GymWorkout) -> WorkoutView:
     )
 
 
-def _set_view(row: GymSet | gym.SetEntry) -> SetView:
+def _set_view(row: GymSet | gym.SetEntry, rest_s: int | None = None) -> SetView:
     return SetView(
         category=row.category,
         exercise=row.exercise,
@@ -198,6 +200,7 @@ def _set_view(row: GymSet | gym.SetEntry) -> SetView:
         reps=row.reps,
         weight_kg=row.weight_kg,
         duration_s=row.duration_s,
+        rest_s=rest_s,
         source=row.source if isinstance(row, GymSet) else FROM_PERSON,
     )
 
@@ -248,7 +251,9 @@ def _change(now: GymSet, then: GymSet) -> str | None:
 
 
 def _reports(
-    workout: GymWorkout, earlier: Sequence[tuple[GymWorkout, GymSet]]
+    workout: GymWorkout,
+    earlier: Sequence[tuple[GymWorkout, GymSet]],
+    rests: dict[int, int],
 ) -> list[ExerciseReport]:
     done: dict[tuple[str | None, str | None], list[GymSet]] = {}
     for row in workout.sets:
@@ -265,7 +270,7 @@ def _reports(
         reports.append(
             ExerciseReport(
                 label=catalogue.label_for(category, name),
-                sets=[_set_view(row) for row in sets],
+                sets=[_set_view(row, rests.get(row.position)) for row in sets],
                 volume_kg=gym.volume(sets),
                 best=_said(best) if best else None,
                 one_rep_max_kg=round(_worth(best)[1], 1)
@@ -439,7 +444,9 @@ async def read_one(
     workout_id: uuid.UUID, user: CurrentUserDep, session: SessionDep
 ) -> WorkoutDetail:
     workout = await _mine(session, user.id, workout_id)
-    reports = _reports(workout, await gym.earlier_sets(session, workout))
+    reports = _reports(
+        workout, await gym.earlier_sets(session, workout), await gym.rests(session, workout)
+    )
     return WorkoutDetail(
         **_view(workout).model_dump(),
         activity_id=workout.activity_external_id,

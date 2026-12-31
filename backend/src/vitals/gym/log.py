@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import pairwise
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -47,6 +48,43 @@ class Imported:
     created: int = 0
     updated: int = 0
     attached: int = 0
+
+
+# Anything longer was a break, and anything shorter is the watch splitting one set in two.
+REST_S = (5, 1200)
+
+
+async def rests(session: AsyncSession, workout: GymWorkout) -> dict[int, int]:
+    """Seconds of rest after a set and before the next of the same exercise, by position.
+
+    From the times on the watch. They only fit while the log has as many sets as the watch
+    counted, so after one was added or taken out there are none.
+    """
+    if workout.activity_external_id is None:
+        return {}
+    recorded = list(
+        await session.scalars(
+            select(ExerciseSet)
+            .where(
+                ExerciseSet.user_id == workout.user_id,
+                ExerciseSet.activity_external_id == workout.activity_external_id,
+            )
+            .order_by(ExerciseSet.position)
+        )
+    )
+    if len(recorded) != len(workout.sets):
+        return {}
+    found: dict[int, int] = {}
+    timed = zip(pairwise(workout.sets), pairwise(recorded), strict=True)
+    for (done, then), (watch, after) in timed:
+        if (done.category, done.exercise) != (then.category, then.exercise):
+            continue
+        if watch.started_at is None or after.started_at is None or watch.duration_s is None:
+            continue
+        rest = (after.started_at - watch.started_at).total_seconds() - watch.duration_s
+        if REST_S[0] <= rest <= REST_S[1]:
+            found[done.position] = round(rest)
+    return found
 
 
 async def import_garmin(

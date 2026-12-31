@@ -837,6 +837,38 @@ async def test_a_gym_session_is_measured_against_the_last_one(
     assert (first[0]["change"], first[0]["improved"]) == ("−10 kg", False)
 
 
+async def test_a_recorded_session_says_how_long_the_rests_were(
+    client: ClientFactory, user: AppUser, pg_session: AsyncSession
+) -> None:
+    begun = datetime.combine(TODAY, time(0, 5), UTC)
+    await _session_on_watch(pg_session, at=begun, weights=(50, 55, 55, 55))
+    recorded = await pg_session.scalars(select(ExerciseSet).order_by(ExerciseSet.position))
+    # Rests of 2 minutes and of half an hour, and a last set of something else.
+    for row, minute in zip(recorded, (0, 2.5, 33, 35), strict=True):
+        row.started_at = begun + timedelta(minutes=minute)
+        row.duration_s = 30
+        if row.position == 3:
+            row.category = row.exercise = "PLANK"
+    await pg_session.commit()
+    await import_garmin(pg_session, user_id=USER_ID)
+
+    async with client() as http:
+        path = f"/gym/workouts/{(await _log(http))[0]['id']}"
+
+        async def rests() -> list[int | None]:
+            shown = (await http.get(path, headers=ME)).json()["exercises"]
+            return [s["rest_s"] for e in shown for s in e["sets"]]
+
+        assert await rests() == [120, None, None, None]
+        # Corrected weights keep the times. With a set taken out, nobody knows whose they are.
+        mine = {"date": TODAY.isoformat(), "sets": [*[_bench(reps=6)] * 3, _bench(reps=9)]}
+        mine["sets"][3] = {"category": "PLANK", "exercise": "PLANK", "duration_s": 30}
+        await http.put(path, headers=ME, json=mine)
+        assert await rests() == [120, None, None, None]
+        await http.put(path, headers=ME, json={**mine, "sets": mine["sets"][:3]})
+        assert await rests() == [None, None, None]
+
+
 async def test_a_recorded_session_and_its_activity_point_at_each_other(
     client: ClientFactory, user: AppUser, pg_session: AsyncSession
 ) -> None:

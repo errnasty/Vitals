@@ -1,0 +1,218 @@
+"""The figures someone is compared with the rest of the world on.
+
+Only the figures: what they are worth against published studies is worked out by the app,
+which knows the person's age and sex. Neither is stored here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import date, timedelta
+from typing import Literal
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+from sqlalchemy import func, select
+
+from vitals import clock
+from vitals.api.deps import CurrentUserDep, SessionDep
+from vitals.api.routers.body import seconds_of
+from vitals.db.models import Activity, GymWorkout, PersonalRecord
+from vitals.gym import catalogue
+from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import Point, daily_series
+from vitals.stats.compute import BEST_DAYS, MAX_REPS, Lift, one_rep_max
+from vitals.stats.load import STALE_RACE_DAYS, STALE_VO2MAX_DAYS, load
+
+router = APIRouter(tags=["world"])
+
+# Long enough that a week off or a bad night doesn't move a rank.
+RECENT_DAYS = 30
+WEEKS = 4
+# How many days of readings an average needs before it says anything.
+ENOUGH_HEART, ENOUGH_ACTIVE = 7, 14
+YEAR = timedelta(days=365)
+FIVE_KM_RECORD = 3
+FIVE_KM = 5000
+
+LiftKey = Literal["squat", "bench", "deadlift"]
+# Only the barbell lifts that competitions hold, and the ones that are never heavier.
+# None: the watch knew the movement but not the variation.
+LIFTS: dict[LiftKey, tuple[str, frozenset[str | None]]] = {
+    "squat": (catalogue.SQUAT, frozenset({"BARBELL_BACK_SQUAT", "BARBELL_FRONT_SQUAT"})),
+    "bench": (
+        catalogue.PUSH,
+        frozenset({"BARBELL_BENCH_PRESS", "INCLINE_BARBELL_BENCH_PRESS", None}),
+    ),
+    "deadlift": (
+        catalogue.HINGE,
+        frozenset({"BARBELL_DEADLIFT", "SUMO_DEADLIFT", "ROMANIAN_DEADLIFT", None}),
+    ),
+}
+PULL_UPS = frozenset({"PULL_UP", "CHIN_UP", "WEIGHTED_PULL_UP", "WEIGHTED_CHIN_UP"})
+
+
+class FiveKmView(BaseModel):
+    seconds: int
+    # A prediction is the watch's own guess, for someone who hasn't run one this year.
+    source: Literal["run", "prediction"]
+    date: date
+
+
+class LiftView(BaseModel):
+    key: LiftKey
+    # The estimated best single, and what it is in bodyweights.
+    weight_kg: float
+    ratio: float
+    date: date
+
+
+class PullUpsView(BaseModel):
+    reps: int
+    date: date
+
+
+class WorldResponse(BaseModel):
+    today: date
+    vo2max: float | None
+    resting_hr: float | None
+    # Moderate and vigorous minutes a week, each counted once.
+    active_minutes: int | None
+    five_km: FiveKmView | None
+    longest_run_m: int | None
+    lifts: list[LiftView]
+    # Lifts are there, but not what the person weighs.
+    needs_weight: bool
+    pull_ups: PullUpsView | None
+    # Days with a gym session, a week. None for someone who has never logged one.
+    gym_days: float | None
+
+
+def average(points: Sequence[Point], enough: int) -> float | None:
+    return sum(p.value for p in points) / len(points) if len(points) >= enough else None
+
+
+def active_minutes(moderate: Sequence[Point], vigorous: Sequence[Point]) -> int | None:
+    """A week's worth, from the days the watch was worn."""
+    days: dict[date, float] = {}
+    for point in (*moderate, *vigorous):
+        days[point.calendar_date] = days.get(point.calendar_date, 0) + point.value
+    return round(sum(days.values()) / len(days) * 7) if len(days) >= ENOUGH_ACTIVE else None
+
+
+def best_lifts(lifts: Sequence[Lift], bodyweight: float, day: date) -> list[LiftView]:
+    best: dict[LiftKey, LiftView] = {}
+    for lift in lifts:
+        if not lift.weight_kg or not lift.reps or lift.reps > MAX_REPS:
+            continue
+        if not day - timedelta(days=BEST_DAYS) < lift.day <= day:
+            continue
+        exercise = catalogue.find(lift.category, lift.exercise)
+        for key, (pattern, names) in LIFTS.items():
+            if exercise is None or exercise.pattern != pattern or lift.exercise not in names:
+                continue
+            maximum = one_rep_max(lift.weight_kg, lift.reps)
+            if key not in best or maximum > best[key].weight_kg:
+                best[key] = LiftView(
+                    key=key, weight_kg=maximum, ratio=maximum / bodyweight, date=lift.day
+                )
+    return [best[key] for key in LIFTS if key in best]
+
+
+def most_pull_ups(lifts: Sequence[Lift], day: date) -> PullUpsView | None:
+    done = [
+        PullUpsView(reps=lift.reps, date=lift.day)
+        for lift in lifts
+        if lift.exercise in PULL_UPS
+        and lift.reps
+        and day - timedelta(days=BEST_DAYS) < lift.day <= day
+    ]
+    return max(done, key=lambda p: (p.reps, p.date), default=None)
+
+
+@router.get("/world", response_model=WorldResponse)
+async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
+    today = clock.today(user.timezone)
+    recent = today - timedelta(days=RECENT_DAYS - 1)
+    month = today - timedelta(days=7 * WEEKS - 1)
+
+    async def series(metric: str, start: date) -> list[Point]:
+        return await daily_series(session, user_id=user.id, metric=metric, start=start, end=today)
+
+    inputs = await load(session, user_id=user.id, start=today, end=today)
+    trend = inputs.vo2max_trend[-1] if inputs.vo2max_trend else None
+    weight = inputs.bodyweight(today)
+
+    begin, until = clock.bounds(today - YEAR, today, user.timezone)
+    runs = list(
+        await session.scalars(
+            select(Activity).where(
+                Activity.user_id == user.id,
+                Activity.started_at >= begin,
+                Activity.started_at < until,
+                Activity.activity_type.contains("run"),
+                Activity.distance_m > 0,
+            )
+        )
+    )
+    # A longer run at this pace went through five kilometres at least this fast.
+    fives = [
+        FiveKmView(
+            seconds=round(seconds_of(run) * FIVE_KM / run.distance_m),
+            source="run",
+            date=clock.day_of(run.started_at, user.timezone),
+        )
+        for run in runs
+        if run.started_at and run.distance_m and run.distance_m >= FIVE_KM and seconds_of(run)
+    ]
+    for record in await session.scalars(
+        select(PersonalRecord).where(
+            PersonalRecord.user_id == user.id,
+            PersonalRecord.type_id == FIVE_KM_RECORD,
+            PersonalRecord.achieved_at >= begin,
+            PersonalRecord.value > 0,
+        )
+    ):
+        assert record.achieved_at is not None  # filtered above
+        fives.append(
+            FiveKmView(
+                seconds=round(record.value),
+                source="run",
+                date=clock.day_of(record.achieved_at, user.timezone),
+            )
+        )
+    if not fives:
+        since = today - timedelta(days=STALE_RACE_DAYS)
+        fives = [
+            FiveKmView(seconds=round(p.value), source="prediction", date=p.calendar_date)
+            for p in (await series(silver.RACE_PREDICTION_5K, since))[-1:]
+        ]
+
+    begin_recent, _ = clock.bounds(recent, today, user.timezone)
+    sessions = select(func.count(func.distinct(GymWorkout.performed_on))).where(
+        GymWorkout.user_id == user.id,
+        GymWorkout.hidden.is_(False),
+        GymWorkout.performed_on <= today,
+    )
+    ever = await session.scalar(sessions)
+    gym_days = await session.scalar(sessions.where(GymWorkout.performed_on >= month))
+
+    lately = [
+        round(r.distance_m or 0) for r in runs if r.started_at and r.started_at >= begin_recent
+    ]
+    lifts = best_lifts(inputs.lifts, weight[0] if weight else 1, today)
+    return WorldResponse(
+        today=today,
+        vo2max=trend[1] if trend and (today - trend[0]).days <= STALE_VO2MAX_DAYS else None,
+        resting_hr=average(await series(silver.RESTING_HR, recent), ENOUGH_HEART),
+        active_minutes=active_minutes(
+            await series(silver.INTENSITY_MINUTES_MODERATE, month),
+            await series(silver.INTENSITY_MINUTES_VIGOROUS, month),
+        ),
+        five_km=min(fives, key=lambda f: f.seconds, default=None),
+        longest_run_m=max(lately, default=None),
+        lifts=lifts if weight else [],
+        needs_weight=bool(lifts) and weight is None,
+        pull_ups=most_pull_ups(inputs.lifts, today),
+        gym_days=round((gym_days or 0) / WEEKS, 2) if ever else None,
+    )

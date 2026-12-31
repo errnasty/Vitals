@@ -1,0 +1,151 @@
+"""The figures behind the world rank."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, date, datetime, time, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from tests.test_body_api import (  # noqa: F401  (client and user are fixtures)
+    ME,
+    OTHER,
+    TODAY,
+    USER_ID,
+    ClientFactory,
+    _run,
+    client,
+    user,
+)
+from vitals.api.routers.world import active_minutes, best_lifts, most_pull_ups
+from vitals.db.models import AppUser, GymSet, GymWorkout, MetricDaily, PersonalRecord, UserGoal
+from vitals.normalize import canonical as silver
+from vitals.normalize.resolver import Point
+from vitals.stats.compute import Lift
+
+NOW = date(2026, 12, 1)
+
+
+def lift(name: str | None, reps: int, kg: float | None, ago: int = 1, of: str = "SQUAT") -> Lift:
+    return Lift(NOW - timedelta(days=ago), of, name, reps, kg)
+
+
+def point(ago: int, value: float) -> Point:
+    return Point(NOW - timedelta(days=ago), value, "min", "garmin")
+
+
+def test_only_lifts_competitions_hold_are_compared() -> None:
+    held = best_lifts(
+        [
+            lift("BARBELL_BACK_SQUAT", 5, 90),
+            lift("BARBELL_BACK_SQUAT", 1, 100),
+            lift("LEG_PRESS", 5, 250),
+            lift("BARBELL_BACK_SQUAT", 1, 140, ago=200),
+            # Too many repetitions to say what a single would be.
+            lift("BARBELL_BACK_SQUAT", 20, 90),
+            lift("TRAP_BAR_DEADLIFT", 1, 200, of="DEADLIFT"),
+            lift(None, 1, 130, of="DEADLIFT"),
+            lift("DUMBBELL_BENCH_PRESS", 5, 40, of="BENCH_PRESS"),
+        ],
+        80,
+        NOW,
+    )
+    assert [(h.key, h.weight_kg, h.ratio) for h in held] == [
+        ("squat", 105, 105 / 80),
+        ("deadlift", 130, 130 / 80),
+    ]
+
+
+def test_pull_ups_are_the_most_in_one_set() -> None:
+    done = [lift("PULL_UP", 8, None, of="PULL_UP"), lift("LAT_PULLDOWN", 12, 50, of="PULL_UP")]
+    best = most_pull_ups(done, NOW)
+    assert best and best.reps == 8
+    assert most_pull_ups([], NOW) is None
+
+
+def test_active_minutes_need_two_weeks_of_wear() -> None:
+    walks, runs = [point(n, 20) for n in range(14)], [point(n, 10) for n in range(0, 14, 2)]
+    assert active_minutes(walks, runs) == 175
+    assert active_minutes(walks[:13], []) is None
+
+
+async def test_what_the_world_is_told(
+    client: ClientFactory,  # noqa: F811
+    user: AppUser,  # noqa: F811
+    pg_session: AsyncSession,
+) -> None:
+    async with client() as http:
+        empty = (await http.get("/world", headers=ME)).json()
+        assert empty == {
+            "today": TODAY.isoformat(),
+            "vo2max": None,
+            "resting_hr": None,
+            "active_minutes": None,
+            "five_km": None,
+            "longest_run_m": None,
+            "lifts": [],
+            "needs_weight": False,
+            "pull_ups": None,
+            "gym_days": None,
+        }
+
+        pg_session.add_all(
+            MetricDaily(
+                user_id=USER_ID,
+                source="garmin",
+                metric=metric,
+                calendar_date=TODAY - timedelta(days=n),
+                value=value,
+                unit=unit,
+            )
+            for n in range(20)
+            for metric, value, unit in (
+                (silver.RESTING_HR, 50 + n % 2, "bpm"),
+                (silver.INTENSITY_MINUTES_MODERATE, 20, "min"),
+                (silver.RACE_PREDICTION_5K, 1400 + n, "s"),
+            )
+        )
+        workout = GymWorkout(id=uuid.uuid4(), user_id=USER_ID, performed_on=TODAY, name="Legs")
+        pg_session.add(workout)
+        await pg_session.flush()
+        pg_session.add(
+            GymSet(
+                workout_id=workout.id,
+                user_id=USER_ID,
+                position=0,
+                category="SQUAT",
+                exercise="BARBELL_BACK_SQUAT",
+                reps=1,
+                weight_kg=100,
+            )
+        )
+        await pg_session.commit()
+        said = (await http.get("/world", headers=ME)).json()
+        assert (said["resting_hr"], said["active_minutes"]) == (50.5, 140)
+        # Nobody's five kilometres yet, so the watch's guess stands in.
+        assert (said["five_km"]["seconds"], said["five_km"]["source"]) == (1400, "prediction")
+        assert (said["lifts"], said["needs_weight"], said["gym_days"]) == ([], True, 0.25)
+
+        pg_session.add(UserGoal(user_id=USER_ID, bodyweight_kg=80, bodyweight_on=TODAY))
+        pg_session.add_all([_run("short", days_ago=2, km=3), _run("long", days_ago=3, km=10)])
+        at = datetime.combine(TODAY - timedelta(days=9), time(12), UTC)
+        for key, value, when in (("new", 1450, at), ("old", 1000, at - timedelta(days=500))):
+            pg_session.add(
+                PersonalRecord(
+                    user_id=USER_ID,
+                    source="garmin",
+                    external_id=key,
+                    type_id=3,
+                    value=value,
+                    achieved_at=when,
+                )
+            )
+        await pg_session.commit()
+        said = (await http.get("/world", headers=ME)).json()
+        assert (said["five_km"]["seconds"], said["five_km"]["source"]) == (1450, "run")
+        assert said["longest_run_m"] == 10_000
+        assert [(x["key"], x["ratio"]) for x in said["lifts"]] == [("squat", 1.25)]
+
+        # Someone else's figures are their own.
+        assert (await http.get("/world", headers=OTHER)).json() == empty
+        assert (await http.get("/world")).status_code == 401

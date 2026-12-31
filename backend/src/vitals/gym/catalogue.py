@@ -102,6 +102,21 @@ CATALOGUE: tuple[Exercise, ...] = (
     _e("PLANK", "PLANK", "Plank"),
     _e("LEG_RAISE", "HANGING_LEG_RAISE", "Hanging leg raise"),
     _e("CRUNCH", "CABLE_CRUNCH", "Cable crunch"),
+    _e("SIT_UP", "SIT_UP", "Sit-up"),
+    # Without weights, for a session at home.
+    _e("SQUAT", "AIR_SQUAT", "Bodyweight squat"),
+    _e("SQUAT", "STEP_UP", "Step-up"),
+    _e("LUNGE", "LUNGE", "Walking lunge"),
+    _e("HIP_RAISE", "HIP_RAISE", "Glute bridge"),
+    _e("HIP_RAISE", "SINGLE_LEG_HIP_RAISE", "Single-leg bridge"),
+    _e("CALF_RAISE", "STANDING_CALF_RAISE", "Bodyweight calf raise"),
+    _e("PUSH_UP", "PIKE_PUSH_UP", "Pike push-up"),
+    _e("ROW", "INVERTED_ROW", "Inverted row"),
+    _e("HYPEREXTENSION", "SUPERMAN_FROM_FLOOR", "Superman"),
+    _e("PLANK", "SIDE_PLANK", "Side plank"),
+    _e("PLANK", "MOUNTAIN_CLIMBER", "Mountain climber"),
+    _e("CRUNCH", "BICYCLE_CRUNCH", "Bicycle crunch"),
+    _e("HIP_STABILITY", "DEAD_BUG", "Dead bug"),
 )
 
 BY_NAME = {exercise.name: exercise for exercise in CATALOGUE}

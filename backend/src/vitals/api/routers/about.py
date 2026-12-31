@@ -103,6 +103,26 @@ async def about(user: CurrentUserDep, session: SessionDep) -> AboutResponse:
     return AboutResponse(as_of=today, sections=sections)
 
 
+async def for_the_plan(session: AsyncSession, user: AppUser, today: date) -> list[Section]:
+    """The part of this a training plan needs: how they are now, and the last sessions."""
+    recent = list(
+        await session.scalars(
+            select(Activity)
+            .where(Activity.user_id == user.id, Activity.started_at.is_not(None))
+            .order_by(Activity.started_at.desc())
+            .limit(RECENT_ACTIVITIES)
+        )
+    )
+    readings = await _readings(session, user.id, today)
+    sections = {
+        "Strength and Stamina, each out of 100": await _stats(session, user, today),
+        "Sleep, heart and weight": [line for line in readings if " averages: " not in line],
+        "Latest activities": _latest(recent, user),
+        "Gym: latest sessions": await _sessions(session, user.id),
+    }
+    return [Section(title=title, lines=lines) for title, lines in sections.items() if lines]
+
+
 async def _stats(session: AsyncSession, user: AppUser, today: date) -> list[str]:
     then = today - timedelta(days=90)
     inputs = await load(session, user_id=user.id, start=then, end=today)

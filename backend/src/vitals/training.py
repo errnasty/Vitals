@@ -43,6 +43,8 @@ class Planned:
     plan: str | None = None
     # The recording of it, once it is done.
     activity_id: str | None = None
+    # Garmin's number for the workout, by which one that came from the app is known.
+    workout_id: str | None = None
 
 
 def _number(value: Any) -> float | None:
@@ -74,6 +76,7 @@ def _one(item: Any, plan: str | None) -> Planned | None:
         race=bool(item.get("race")),
         plan=_text(item.get("tpPlanName")) or plan,
         activity_id=str(done) if done else None,
+        workout_id=str(number) if (number := item.get("workoutId")) else None,
     )
 
 

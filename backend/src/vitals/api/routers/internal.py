@@ -29,6 +29,7 @@ from vitals.api.routers.body import (
     stats_for,
 )
 from vitals.api.routers.gym import TodaySync, sync_today
+from vitals.api.routers.planning import PlanningResponse, planning
 from vitals.api.routers.training import PlannedView, training_plan
 from vitals.auth.policy import MIN_SERVICE_KEY, is_service_key
 from vitals.db.models import AppUser, VitalsScore
@@ -89,7 +90,9 @@ class MorningResponse(BaseModel):
     readiness: int | None
     # Today's isn't there yet, but there was one in the last few days.
     readiness_coming: bool
-    # What the plan still asks for today.
+    # What the plan still asks for today: all of it, and the first of them for the
+    # web app that came before there could be two.
+    workouts: list[PlannedView]
     planned: PlannedView | None
 
 
@@ -104,17 +107,21 @@ async def morning(user: AccountDep, session: SessionDep) -> MorningResponse:
     )
     is_todays = last is not None and last.calendar_date == today
     plan = await training_plan(user, session)
+    left = [w for w in plan.workouts if w.date == today and not w.rest and w.activity_id is None]
     return MorningResponse(
         date=today,
         readiness=round(last.score) if last is not None and is_todays and last.trusted else None,
         readiness_coming=last is not None
         and not is_todays
         and last.calendar_date >= today - STILL_WORN,
-        planned=next(
-            (w for w in plan.workouts if w.date == today and not w.rest and w.activity_id is None),
-            None,
-        ),
+        workouts=left,
+        planned=left[0] if left else None,
     )
+
+
+@router.get("/planning", response_model=PlanningResponse)
+async def for_the_plan(user: AccountDep, session: SessionDep) -> PlanningResponse:
+    return await planning(user, session)
 
 
 @router.post("/sync/today", response_model=TodaySync)

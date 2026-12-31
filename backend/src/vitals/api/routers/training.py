@@ -43,6 +43,7 @@ class PlannedView(BaseModel):
     rest: bool
     race: bool
     activity_id: str | None
+    workout_id: str | None = None
 
 
 class PlanResponse(BaseModel):
@@ -50,6 +51,20 @@ class PlanResponse(BaseModel):
     # What the plan is called, when they all belong to one.
     name: str | None
     workouts: list[PlannedView]
+
+
+def planned_view(p: training.Planned) -> PlannedView:
+    return PlannedView(
+        date=p.day,
+        name=p.name,
+        type=p.kind,
+        duration=fmt.duration(p.duration_s) if p.duration_s else None,
+        distance=f"{p.distance_m / 1000:.1f} km" if p.distance_m else None,
+        rest=p.rest,
+        race=p.race,
+        activity_id=p.activity_id,
+        workout_id=p.workout_id,
+    )
 
 
 @router.get("/training-plan", response_model=PlanResponse)
@@ -67,19 +82,7 @@ async def training_plan(user: CurrentUserDep, session: SessionDep) -> PlanRespon
     return PlanResponse(
         today=today,
         name=names.pop() if len(names) == 1 else None,
-        workouts=[
-            PlannedView(
-                date=p.day,
-                name=p.name,
-                type=p.kind,
-                duration=fmt.duration(p.duration_s) if p.duration_s else None,
-                distance=f"{p.distance_m / 1000:.1f} km" if p.distance_m else None,
-                rest=p.rest,
-                race=p.race,
-                activity_id=p.activity_id,
-            )
-            for p in planned
-        ],
+        workouts=[planned_view(p) for p in planned],
     )
 
 

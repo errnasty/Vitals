@@ -194,6 +194,14 @@ class GarminSource:
 
         return await self._run([], kind="activity", after=fill)
 
+    async def on_watch(self, do: Callable[[GarminClient], Awaitable[None]]) -> SyncOutcome:
+        """Something the person asked to have changed at Garmin, under the same limits."""
+
+        async def act(client: GarminClient, _run: uuid.UUID, _p: _Progress) -> None:
+            await do(client)
+
+        return await self._run([], kind="watch", after=act)
+
     async def coverage(self, *, since: date | None = None) -> coverage.Coverage:
         """What exists, up to yesterday: today is always unfinished."""
         until = self._today() - timedelta(days=1)

@@ -991,6 +991,7 @@ async def test_the_app_asks_for_the_morning_and_for_anything_new(
             "date": TODAY.isoformat(),
             "readiness": None,
             "readiness_coming": True,
+            "workouts": [],
             "planned": None,
         }
         pg_session.add(score(USER_ID, 0, 81.6))

@@ -42,7 +42,7 @@ def coach(*items: Any) -> dict[str, Any]:
 
 def test_both_places_are_read_alike() -> None:
     (one,) = read("planned_workouts", calendar(item("2026-12-23"))) or []
-    assert one == Planned(date(2026, 12, 23), "Base", "running", 2700, None)
+    assert one == Planned(date(2026, 12, 23), "Base", "running", 2700, None, workout_id="1")
     run, rest = (
         read(
             "coach_week",

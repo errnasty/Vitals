@@ -124,6 +124,7 @@ class ExerciseView(BaseModel):
     bodyweight: bool
     # Entered as the weight of one dumbbell, and both are lifted.
     pair: bool
+    part: catalogue.Part | None = None
     last_reps: int | None = None
     last_weight_kg: float | None = None
 
@@ -374,6 +375,7 @@ async def exercises(user: CurrentUserDep, session: SessionDep) -> list[ExerciseV
             label=catalogue.label_for(row.category, name),
             bodyweight=bool((known := catalogue.BY_NAME.get(name)) and known.bodyweight),
             pair=bool(known and known.pair),
+            part=catalogue.part_of(row.category, name),
             last_reps=row.reps,
             last_weight_kg=row.weight_kg,
         )
@@ -386,6 +388,7 @@ async def exercises(user: CurrentUserDep, session: SessionDep) -> list[ExerciseV
             label=e.label,
             bodyweight=e.bodyweight,
             pair=e.pair,
+            part=catalogue.part_of(e.category, e.name),
         )
         for e in catalogue.CATALOGUE
         if e.name not in used

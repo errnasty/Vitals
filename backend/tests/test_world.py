@@ -17,7 +17,7 @@ from tests.test_body_api import (  # noqa: F401  (client and user are fixtures)
     client,
     user,
 )
-from vitals.api.routers.world import active_minutes, best_lifts, most_pull_ups
+from vitals.api.routers.world import active_minutes, best_lifts, best_others, most_pull_ups
 from vitals.db.models import AppUser, GymSet, GymWorkout, MetricDaily, PersonalRecord, UserGoal
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import Point
@@ -34,7 +34,7 @@ def point(ago: int, value: float) -> Point:
     return Point(NOW - timedelta(days=ago), value, "min", "garmin")
 
 
-def test_only_lifts_competitions_hold_are_compared() -> None:
+def test_the_lifts_competitions_hold() -> None:
     held = best_lifts(
         [
             lift("BARBELL_BACK_SQUAT", 5, 90),
@@ -52,8 +52,38 @@ def test_only_lifts_competitions_hold_are_compared() -> None:
     )
     assert [(h.key, h.weight_kg, h.ratio) for h in held] == [
         ("squat", 105, 105 / 80),
+        # Both dumbbells.
+        ("bench", 80 * (1 + 5 / 30), 80 * (1 + 5 / 30) / 80),
         ("deadlift", 130, 130 / 80),
     ]
+
+
+def test_a_bench_lighter_than_a_bar_is_a_dumbbell_in_each_hand() -> None:
+    def bench(name: str | None, kg: float) -> float:
+        return best_lifts([lift(name, 1, kg, of="BENCH_PRESS")], 80, NOW)[0].weight_kg
+
+    assert [bench(None, 12), bench(None, 20)] == [24, 20]
+    assert bench("BARBELL_BENCH_PRESS", 12) == 12
+
+
+def test_presses_and_pulls_are_told_apart() -> None:
+    held = best_others(
+        [
+            lift("LAT_PULLDOWN", 1, 50, of="PULL_UP"),
+            lift("SEATED_CABLE_ROW", 1, 60, of="ROW"),
+            lift("BARBELL_ROW", 1, 90, ago=200, of="ROW"),
+            lift("DUMBBELL_SHOULDER_PRESS", 1, 18, of="SHOULDER_PRESS"),
+            lift("DUMBBELL_LATERAL_RAISE", 1, 30, of="LATERAL_RAISE"),
+        ],
+        80,
+        NOW,
+    )
+    assert [(h.key, h.label, h.weight_kg) for h in held] == [
+        ("press", "Dumbbell shoulder press", 36),
+        ("pull", "Seated cable row", 60),
+    ]
+    # A pull-up lifts the person.
+    assert best_others([lift("PULL_UP", 1, None, of="PULL_UP")], 80, NOW)[0].ratio == 1
 
 
 def test_pull_ups_are_the_most_in_one_set() -> None:
@@ -84,6 +114,7 @@ async def test_what_the_world_is_told(
             "five_km": None,
             "longest_run_m": None,
             "lifts": [],
+            "other_lifts": [],
             "needs_weight": False,
             "pull_ups": None,
             "gym_days": None,

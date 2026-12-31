@@ -28,6 +28,8 @@ LIFT_WEIGHT, VOLUME_WEIGHT = 0.75, 0.25
 # A set of thirteen says more about endurance than about a one-rep maximum.
 MAX_REPS = 12
 PATTERNS_NEEDED = 3
+# The lightest barbell there is in most gyms. Less than this was in one hand.
+LIGHTEST_BAR_KG = 15
 # Estimated one-rep max as a multiple of bodyweight that a committed amateur reaches
 # after some years. Worth 80; the curve below says what fractions of it are worth.
 ADVANCED = {
@@ -98,12 +100,17 @@ def one_rep_max(weight_kg: float, reps: int) -> float:
     return weight_kg if reps <= 1 else weight_kg * (1 + reps / 30)
 
 
-def _load(lift: Lift, exercise: catalogue.Exercise | None, bodyweight: float) -> float | None:
+def load_of(lift: Lift, exercise: catalogue.Exercise | None, bodyweight: float) -> float | None:
     if exercise is not None and exercise.bodyweight:
         return bodyweight + (lift.weight_kg or 0)
     if not lift.weight_kg:
         return None
-    return lift.weight_kg * (2 if exercise is not None and exercise.pair else 1)
+    if exercise is None:
+        return lift.weight_kg
+    # A watch that knew the press but not the kind of it, holding less than a bar weighs.
+    unnamed = not exercise.name and exercise.pattern in (catalogue.PUSH, catalogue.PRESS)
+    in_each_hand = exercise.pair or (unnamed and lift.weight_kg < LIGHTEST_BAR_KG)
+    return lift.weight_kg * (2 if in_each_hand else 1)
 
 
 def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat:
@@ -118,7 +125,7 @@ def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat
     weeks: set[int] = set()
     for lift in window:
         exercise = catalogue.find(lift.category, lift.exercise)
-        load = _load(lift, exercise, bodyweight)
+        load = load_of(lift, exercise, bodyweight)
         if load is None or not lift.reps:
             continue
         weeks.add((day - lift.day).days // 7)

@@ -21,7 +21,7 @@ from vitals.db.models import Activity, GymWorkout, PersonalRecord
 from vitals.gym import catalogue
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import Point, daily_series
-from vitals.stats.compute import BEST_DAYS, MAX_REPS, Lift, one_rep_max
+from vitals.stats.compute import BEST_DAYS, MAX_REPS, Lift, load_of, one_rep_max
 from vitals.stats.load import STALE_RACE_DAYS, STALE_VO2MAX_DAYS, load
 
 router = APIRouter(tags=["world"])
@@ -36,19 +36,30 @@ FIVE_KM_RECORD = 3
 FIVE_KM = 5000
 
 LiftKey = Literal["squat", "bench", "deadlift"]
-# Only the barbell lifts that competitions hold, and the ones that are never heavier.
+# Only the lifts that competitions hold, and the ones that are never heavier.
 # None: the watch knew the movement but not the variation.
 LIFTS: dict[LiftKey, tuple[str, frozenset[str | None]]] = {
     "squat": (catalogue.SQUAT, frozenset({"BARBELL_BACK_SQUAT", "BARBELL_FRONT_SQUAT"})),
     "bench": (
         catalogue.PUSH,
-        frozenset({"BARBELL_BENCH_PRESS", "INCLINE_BARBELL_BENCH_PRESS", None}),
+        frozenset(
+            {
+                "BARBELL_BENCH_PRESS",
+                "INCLINE_BARBELL_BENCH_PRESS",
+                "DUMBBELL_BENCH_PRESS",
+                "INCLINE_DUMBBELL_BENCH_PRESS",
+                None,
+            }
+        ),
     ),
     "deadlift": (
         catalogue.HINGE,
         frozenset({"BARBELL_DEADLIFT", "SUMO_DEADLIFT", "ROMANIAN_DEADLIFT", None}),
     ),
 }
+OtherKey = Literal["press", "pull"]
+# Lifts no competition holds, by the pattern they share.
+OTHERS: dict[OtherKey, str] = {"press": catalogue.PRESS, "pull": catalogue.PULL}
 PULL_UPS = frozenset({"PULL_UP", "CHIN_UP", "WEIGHTED_PULL_UP", "WEIGHTED_CHIN_UP"})
 
 
@@ -62,6 +73,15 @@ class FiveKmView(BaseModel):
 class LiftView(BaseModel):
     key: LiftKey
     # The estimated best single, and what it is in bodyweights.
+    weight_kg: float
+    ratio: float
+    date: date
+
+
+class OtherLiftView(BaseModel):
+    key: OtherKey
+    # Which of them it was: "Lat pulldown".
+    label: str
     weight_kg: float
     ratio: float
     date: date
@@ -81,6 +101,7 @@ class WorldResponse(BaseModel):
     five_km: FiveKmView | None
     longest_run_m: int | None
     lifts: list[LiftView]
+    other_lifts: list[OtherLiftView]
     # Lifts are there, but not what the person weighs.
     needs_weight: bool
     pull_ups: PullUpsView | None
@@ -108,15 +129,43 @@ def best_lifts(lifts: Sequence[Lift], bodyweight: float, day: date) -> list[Lift
         if not day - timedelta(days=BEST_DAYS) < lift.day <= day:
             continue
         exercise = catalogue.find(lift.category, lift.exercise)
+        load = load_of(lift, exercise, bodyweight)
         for key, (pattern, names) in LIFTS.items():
             if exercise is None or exercise.pattern != pattern or lift.exercise not in names:
                 continue
-            maximum = one_rep_max(lift.weight_kg, lift.reps)
+            assert load is not None  # it has a weight
+            maximum = one_rep_max(load, lift.reps)
             if key not in best or maximum > best[key].weight_kg:
                 best[key] = LiftView(
                     key=key, weight_kg=maximum, ratio=maximum / bodyweight, date=lift.day
                 )
     return [best[key] for key in LIFTS if key in best]
+
+
+def best_others(lifts: Sequence[Lift], bodyweight: float, day: date) -> list[OtherLiftView]:
+    """The best overhead press, and the best row, pulldown or pull-up."""
+    best: dict[OtherKey, OtherLiftView] = {}
+    for lift in lifts:
+        if not lift.reps or lift.reps > MAX_REPS:
+            continue
+        if not day - timedelta(days=BEST_DAYS) < lift.day <= day:
+            continue
+        exercise = catalogue.find(lift.category, lift.exercise)
+        load = load_of(lift, exercise, bodyweight)
+        if exercise is None or not load:
+            continue
+        for key, pattern in OTHERS.items():
+            maximum = one_rep_max(load, lift.reps)
+            if exercise.pattern != pattern or (key in best and maximum <= best[key].weight_kg):
+                continue
+            best[key] = OtherLiftView(
+                key=key,
+                label=catalogue.label_for(lift.category, lift.exercise),
+                weight_kg=maximum,
+                ratio=maximum / bodyweight,
+                date=lift.day,
+            )
+    return [best[key] for key in OTHERS if key in best]
 
 
 def most_pull_ups(lifts: Sequence[Lift], day: date) -> PullUpsView | None:
@@ -201,6 +250,7 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
         round(r.distance_m or 0) for r in runs if r.started_at and r.started_at >= begin_recent
     ]
     lifts = best_lifts(inputs.lifts, weight[0] if weight else 1, today)
+    others = best_others(inputs.lifts, weight[0] if weight else 1, today)
     return WorldResponse(
         today=today,
         vo2max=trend[1] if trend and (today - trend[0]).days <= STALE_VO2MAX_DAYS else None,
@@ -212,7 +262,8 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
         five_km=min(fives, key=lambda f: f.seconds, default=None),
         longest_run_m=max(lately, default=None),
         lifts=lifts if weight else [],
-        needs_weight=bool(lifts) and weight is None,
+        other_lifts=others if weight else [],
+        needs_weight=bool(lifts or others) and weight is None,
         pull_ups=most_pull_ups(inputs.lifts, today),
         gym_days=round((gym_days or 0) / WEEKS, 2) if ever else None,
     )

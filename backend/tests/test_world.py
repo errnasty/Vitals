@@ -117,6 +117,7 @@ async def test_what_the_world_is_told(
             "other_lifts": [],
             "needs_weight": False,
             "pull_ups": None,
+            "lifts_as_of": None,
             "gym_days": None,
         }
 
@@ -180,3 +181,54 @@ async def test_what_the_world_is_told(
         # Someone else's figures are their own.
         assert (await http.get("/world", headers=OTHER)).json() == empty
         assert (await http.get("/world")).status_code == 401
+
+
+async def test_a_long_break_keeps_the_last_lifts(
+    client: ClientFactory,  # noqa: F811
+    user: AppUser,  # noqa: F811
+    pg_session: AsyncSession,
+) -> None:
+    async def train(ago: int, category: str, exercise: str, kg: float, owner: uuid.UUID) -> None:
+        workout = GymWorkout(
+            id=uuid.uuid4(),
+            user_id=owner,
+            performed_on=TODAY - timedelta(days=ago),
+            name="Gym",
+        )
+        pg_session.add(workout)
+        await pg_session.flush()
+        pg_session.add(
+            GymSet(
+                workout_id=workout.id,
+                user_id=owner,
+                position=0,
+                category=category,
+                exercise=exercise,
+                reps=1,
+                weight_kg=kg,
+            )
+        )
+
+    pg_session.add(UserGoal(user_id=USER_ID, bodyweight_kg=80, bodyweight_on=TODAY))
+    last = TODAY - timedelta(days=120)
+    await train(120, "BENCH_PRESS", "BARBELL_BENCH_PRESS", 80, USER_ID)
+    await train(125, "SQUAT", "BARBELL_BACK_SQUAT", 100, USER_ID)
+    # Too long before the last one to have counted then.
+    await train(300, "SQUAT", "BARBELL_BACK_SQUAT", 200, USER_ID)
+    # Back in the gym, but with nothing that is compared.
+    await train(2, "SQUAT", "LEG_PRESS", 150, USER_ID)
+    await pg_session.commit()
+    async with client() as http:
+        said = (await http.get("/world", headers=ME)).json()
+        assert said["lifts_as_of"] == last.isoformat()
+        assert [(x["key"], x["ratio"]) for x in said["lifts"]] == [("squat", 1.25), ("bench", 1)]
+        # As it was then, or the break itself would lower it.
+        assert said["gym_days"] == 0.5
+        assert (await http.get("/world", headers=OTHER)).json()["lifts_as_of"] is None
+
+        # One lift brings it up to date.
+        await train(0, "BENCH_PRESS", "BARBELL_BENCH_PRESS", 60, USER_ID)
+        await pg_session.commit()
+        said = (await http.get("/world", headers=ME)).json()
+        assert said["lifts_as_of"] is None
+        assert [(x["key"], x["ratio"]) for x in said["lifts"]] == [("bench", 0.75)]

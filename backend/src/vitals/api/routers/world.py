@@ -6,6 +6,7 @@ which knows the person's age and sex. Neither is stored here.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from datetime import date, timedelta
 from typing import Literal
@@ -13,11 +14,12 @@ from typing import Literal
 from fastapi import APIRouter
 from pydantic import BaseModel
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from vitals import clock
 from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.api.routers.body import seconds_of
-from vitals.db.models import Activity, GymWorkout, PersonalRecord
+from vitals.db.models import Activity, GymSet, GymWorkout, PersonalRecord
 from vitals.gym import catalogue
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import Point, daily_series
@@ -105,6 +107,10 @@ class WorldResponse(BaseModel):
     # Lifts are there, but not what the person weighs.
     needs_weight: bool
     pull_ups: PullUpsView | None
+    # After twelve weeks without a lift to compare: the day of the last one. The lifts,
+    # pull-ups and gym days are then from the weeks before that day, so that a break
+    # neither raises nor lowers a rank.
+    lifts_as_of: date | None
     # Days with a gym session, a week. None for someone who has never logged one.
     gym_days: float | None
 
@@ -179,6 +185,32 @@ def most_pull_ups(lifts: Sequence[Lift], day: date) -> PullUpsView | None:
     return max(done, key=lambda p: (p.reps, p.date), default=None)
 
 
+async def last_lift(session: AsyncSession, user_id: uuid.UUID) -> date | None:
+    """The last day with a lift that is compared, however long ago."""
+    sets = await session.execute(
+        select(
+            GymWorkout.performed_on,
+            GymSet.category,
+            GymSet.exercise,
+            GymSet.reps,
+            GymSet.weight_kg,
+        )
+        .join(GymSet, GymSet.workout_id == GymWorkout.id)
+        .where(
+            GymWorkout.user_id == user_id,
+            GymWorkout.hidden.is_(False),
+            GymSet.reps.between(1, MAX_REPS),
+        )
+        .order_by(GymWorkout.performed_on.desc())
+    )
+    for row in sets:
+        lift = Lift(*row)
+        # What they weigh has no say in whether it counts.
+        if best_lifts([lift], 1, lift.day) or best_others([lift], 1, lift.day):
+            return lift.day
+    return None
+
+
 @router.get("/world", response_model=WorldResponse)
 async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
     today = clock.today(user.timezone)
@@ -238,19 +270,30 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
         ]
 
     begin_recent, _ = clock.bounds(recent, today, user.timezone)
-    sessions = select(func.count(func.distinct(GymWorkout.performed_on))).where(
-        GymWorkout.user_id == user.id,
-        GymWorkout.hidden.is_(False),
-        GymWorkout.performed_on <= today,
-    )
-    ever = await session.scalar(sessions)
-    gym_days = await session.scalar(sessions.where(GymWorkout.performed_on >= month))
-
     lately = [
         round(r.distance_m or 0) for r in runs if r.started_at and r.started_at >= begin_recent
     ]
     lifts = best_lifts(inputs.lifts, weight[0] if weight else 1, today)
     others = best_others(inputs.lifts, weight[0] if weight else 1, today)
+    as_of = None if lifts or others else await last_lift(session, user.id)
+    # A date typed ahead isn't a break.
+    if as_of and as_of < today:
+        inputs = await load(session, user_id=user.id, start=as_of, end=as_of)
+        weight = inputs.bodyweight(as_of) or weight
+        lifts = best_lifts(inputs.lifts, weight[0] if weight else 1, as_of)
+        others = best_others(inputs.lifts, weight[0] if weight else 1, as_of)
+    else:
+        as_of = None
+    trained_until = as_of or today
+    sessions = select(func.count(func.distinct(GymWorkout.performed_on))).where(
+        GymWorkout.user_id == user.id,
+        GymWorkout.hidden.is_(False),
+        GymWorkout.performed_on <= trained_until,
+    )
+    ever = await session.scalar(sessions)
+    gym_days = await session.scalar(
+        sessions.where(GymWorkout.performed_on > trained_until - timedelta(days=7 * WEEKS))
+    )
     return WorldResponse(
         today=today,
         vo2max=trend[1] if trend and (today - trend[0]).days <= STALE_VO2MAX_DAYS else None,
@@ -264,6 +307,7 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
         lifts=lifts if weight else [],
         other_lifts=others if weight else [],
         needs_weight=bool(lifts or others) and weight is None,
-        pull_ups=most_pull_ups(inputs.lifts, today),
+        pull_ups=most_pull_ups(inputs.lifts, trained_until),
+        lifts_as_of=as_of,
         gym_days=round((gym_days or 0) / WEEKS, 2) if ever else None,
     )

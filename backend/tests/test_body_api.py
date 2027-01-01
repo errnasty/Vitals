@@ -228,12 +228,18 @@ async def test_a_session_deleted_from_the_watch_is_not_counted(
         assert (await http.get("/gym/trained", headers=ME)).json()["parts"]["chest"] == 2
         await http.delete(f"/gym/workouts/{draft['id']}", headers=ME)
         assert (await http.get("/gym/trained", headers=ME)).json() is None
+        # The recording is still there, and says where its entry went.
+        (seen,) = (await http.get("/activities/log", headers=ME)).json()["activities"]
+        recording = (await http.get(f"/activities/{seen['id']}", headers=ME)).json()
+        assert (recording["workout_id"], recording["removed_workout_id"]) == (None, draft["id"])
         # Only its owner can put it back.
         path = f"/gym/workouts/{draft['id']}/restore"
         assert (await http.post(path, headers=OTHER)).status_code == 404
         assert await _log(http) == []
         assert (await http.post(path, headers=ME)).status_code == 204
         assert (await _log(http))[0] == draft
+        recording = (await http.get(f"/activities/{seen['id']}", headers=ME)).json()
+        assert (recording["workout_id"], recording["removed_workout_id"]) == (draft["id"], None)
 
 
 async def test_the_watch_makes_a_draft_and_keeps_it_current(

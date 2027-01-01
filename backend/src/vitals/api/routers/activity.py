@@ -95,6 +95,8 @@ class ActivityResponse(ActivityView):
     time: str
     # The gym log's entry for this session, if it has one.
     workout_id: str | None
+    # That entry, when it was deleted from the log and can be put back.
+    removed_workout_id: str | None
     figures: list[Figure]
     # How many activities `usual` stands for; zero when there are too few.
     usual_of: int
@@ -428,13 +430,14 @@ async def read_one(
             ActivityDetail.user_id == user.id, ActivityDetail.activity_id == row.id
         )
     )
-    workout_id = await session.scalar(
-        select(GymWorkout.id).where(
-            GymWorkout.user_id == user.id,
-            GymWorkout.activity_external_id == activity_id,
-            GymWorkout.hidden.is_(False),
+    logged = (
+        await session.execute(
+            select(GymWorkout.id, GymWorkout.hidden).where(
+                GymWorkout.user_id == user.id,
+                GymWorkout.activity_external_id == activity_id,
+            )
         )
-    )
+    ).first()
 
     missing = False
     if uploaded:
@@ -461,7 +464,8 @@ async def read_one(
         **activity_view(row, user.timezone).model_dump(),
         type_label=type_label(kind),
         time=f"{row.started_at.astimezone(clock.zone(user.timezone)):%H:%M}",
-        workout_id=str(workout_id) if workout_id else None,
+        workout_id=str(logged.id) if logged and not logged.hidden else None,
+        removed_workout_id=str(logged.id) if logged and logged.hidden else None,
         figures=figures,
         usual_of=len(before) if any(f.usual for f in figures) else 0,
         records=[figure for r in records if (figure := _record(r))],

@@ -279,12 +279,11 @@ async def test_the_summary_answers_with_totals_dates_and_units(
         said = (await http.get("/about", headers=ME)).json()
         nothing = (await http.get("/about", headers=OTHER)).json()
     text = {s["title"]: "\n".join(s["lines"]) for s in said["sections"]}
-    assert "Stamina: " in text["Strength and Stamina, each out of 100"]
+    made_of = text["What Strength and Stamina are made of"]
+    assert "VO₂max: " in made_of and "of 100" not in made_of
     assert "Running 20 times, 100.0 km, 8h 20m" in text["Activities, all time"]
     assert "5:00 per km" in text["Activities, all time"]
     assert text["Activities, by month"].startswith(f"{TODAY:%Y-%m}: ") or TODAY.day < 2
     assert "62.5 kg × 5" in text["Gym: best set of each exercise"]
     assert str(TODAY - timedelta(days=3)) in text["Latest activities"]
-    # Someone with nothing gets only the two scores, saying so.
-    assert [s["title"] for s in nothing["sections"]] == ["Strength and Stamina, each out of 100"]
-    assert all("not enough data" in line for line in nothing["sections"][0]["lines"])
+    assert nothing["sections"] == []

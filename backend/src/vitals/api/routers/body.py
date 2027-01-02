@@ -18,7 +18,7 @@ from vitals.db.models import Activity, AppUser, UserGoal
 from vitals.gym import log as gym
 from vitals.gym.catalogue import PATTERN_LABELS
 from vitals.sources.garmin.endpoints import STRENGTH_TYPES
-from vitals.stats.compute import Stat
+from vitals.stats.compute import Stat, weekly_volume
 from vitals.stats.load import RACES, Inputs, load
 
 router = APIRouter(tags=["body"])
@@ -108,12 +108,14 @@ def strength_parts(inputs: Inputs, day: date) -> list[PartView]:
         )
         for best in stat.bests
     ]
-    if stat.value is not None:
+    weight = inputs.bodyweight(day)
+    if stat.value is not None and weight:
+        volume = weekly_volume(inputs.lifts, weight[0], day)
         parts.append(
             PartView(
                 label="Weekly volume",
-                display=fmt.score(stat.parts["volume"]),
-                detail="weight × reps over the last four weeks, against bodyweight",
+                display=f"{volume:.0f}× bodyweight",
+                detail="weight × reps a week, over the last four weeks",
                 points=round(stat.parts["volume"]),
             )
         )

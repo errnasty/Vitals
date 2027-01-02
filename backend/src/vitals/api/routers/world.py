@@ -9,28 +9,37 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from datetime import date, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from vitals import clock
 from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.api.routers.body import seconds_of
-from vitals.db.models import Activity, GymSet, GymWorkout, PersonalRecord
+from vitals.db.models import Activity, AppUser, GymSet, GymWorkout, PersonalRecord
 from vitals.gym import catalogue
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import Point, daily_series
-from vitals.stats.compute import BEST_DAYS, MAX_REPS, Lift, load_of, one_rep_max
-from vitals.stats.load import STALE_RACE_DAYS, STALE_VO2MAX_DAYS, load
+from vitals.stats.compute import (
+    BEST_DAYS,
+    MAX_REPS,
+    Lift,
+    load_of,
+    one_rep_max,
+    weekly_volume,
+)
+from vitals.stats.load import STALE_FITNESS_DAYS, STALE_RACE_DAYS, STALE_VO2MAX_DAYS, load
 
 router = APIRouter(tags=["world"])
 
 # Long enough that a week off or a bad night doesn't move a rank.
 RECENT_DAYS = 30
 WEEKS = 4
+HISTORY_WEEKS = 12
 # How many days of readings an average needs before it says anything.
 ENOUGH_HEART, ENOUGH_ACTIVE = 7, 14
 YEAR = timedelta(days=365)
@@ -113,6 +122,14 @@ class WorldResponse(BaseModel):
     lifts_as_of: date | None
     # Days with a gym session, a week. None for someone who has never logged one.
     gym_days: float | None
+    # Weight times repetitions a week, in bodyweights, from the same four weeks.
+    weekly_volume: float | None
+    # Training load carried over 42 days.
+    training_load: float | None
+
+
+class WorldWeeksResponse(BaseModel):
+    weeks: list[WorldResponse]
 
 
 def average(points: Sequence[Point], enough: int) -> float | None:
@@ -211,9 +228,8 @@ async def last_lift(session: AsyncSession, user_id: uuid.UUID) -> date | None:
     return None
 
 
-@router.get("/world", response_model=WorldResponse)
-async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
-    today = clock.today(user.timezone)
+async def world_on(session: AsyncSession, user: AppUser, today: date) -> WorldResponse:
+    """The figures as they stood on `today`, from nothing that came after it."""
     recent = today - timedelta(days=RECENT_DAYS - 1)
     month = today - timedelta(days=7 * WEEKS - 1)
 
@@ -222,12 +238,22 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
 
     inputs = await load(session, user_id=user.id, start=today, end=today)
     trend = inputs.vo2max_trend[-1] if inputs.vo2max_trend else None
+    fitness = inputs.fitness[-1] if inputs.fitness else None
     weight = inputs.bodyweight(today)
 
     begin, until = clock.bounds(today - YEAR, today, user.timezone)
     runs = list(
         await session.scalars(
-            select(Activity).where(
+            select(Activity)
+            .options(
+                load_only(
+                    Activity.started_at,
+                    Activity.distance_m,
+                    Activity.duration_s,
+                    Activity.moving_duration_s,
+                )
+            )
+            .where(
                 Activity.user_id == user.id,
                 Activity.started_at >= begin,
                 Activity.started_at < until,
@@ -251,6 +277,7 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
             PersonalRecord.user_id == user.id,
             PersonalRecord.type_id == FIVE_KM_RECORD,
             PersonalRecord.achieved_at >= begin,
+            PersonalRecord.achieved_at < until,
             PersonalRecord.value > 0,
         )
     ):
@@ -310,4 +337,35 @@ async def world(user: CurrentUserDep, session: SessionDep) -> WorldResponse:
         pull_ups=most_pull_ups(inputs.lifts, trained_until),
         lifts_as_of=as_of,
         gym_days=round((gym_days or 0) / WEEKS, 2) if ever else None,
+        weekly_volume=round(weekly_volume(inputs.lifts, weight[0], trained_until), 1)
+        if ever and weight
+        else None,
+        training_load=round(fitness[1], 1)
+        if fitness and (today - fitness[0]).days <= STALE_FITNESS_DAYS
+        else None,
+    )
+
+
+@router.get("/world", response_model=WorldResponse)
+async def world(
+    user: CurrentUserDep,
+    session: SessionDep,
+    day: Annotated[date | None, Query(alias="date", description="Default: today")] = None,
+) -> WorldResponse:
+    """The figures as they stand today, or as they stood on an earlier day."""
+    today = clock.today(user.timezone)
+    if day is not None and day > today:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "that day hasn't happened yet")
+    return await world_on(session, user, day or today)
+
+
+@router.get("/world/weeks", response_model=WorldWeeksResponse)
+async def world_weeks(user: CurrentUserDep, session: SessionDep) -> WorldWeeksResponse:
+    """The same figures a week apart, oldest first and today last."""
+    today = clock.today(user.timezone)
+    return WorldWeeksResponse(
+        weeks=[
+            await world_on(session, user, today - timedelta(weeks=ago))
+            for ago in reversed(range(HISTORY_WEEKS))
+        ]
     )

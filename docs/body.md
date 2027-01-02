@@ -6,6 +6,8 @@ What the Doppelgänger app reads from this service, and the rules behind the two
 | --- | --- |
 | `GET /stats` | Strength and Stamina, 0–100, with coverage |
 | `GET /stats/strength`, `GET /stats/stamina` | One stat's parts and its last 12 weeks |
+| `GET /world?date=` | The figures the app compares with published studies, on any day. The app works its points and rank out from these |
+| `GET /world/weeks` | The same, a week apart for 12 weeks |
 | `GET /activities?date=&until=` | Activities by local day, with moving time (skill detection) |
 | `GET/POST /gym/workouts`, `PUT/DELETE /gym/workouts/{id}` | The gym log |
 | `GET /gym/exercises` | The picker: your lifts with their last weight, then the rest |
@@ -15,7 +17,7 @@ What the Doppelgänger app reads from this service, and the rules behind the two
 | `GET /days` | Sleep and training by day, for the app's comparisons |
 | `POST /sync/today` | Fetch today's activities now, at most once per 10 minutes |
 | `GET/PUT /body/settings` | Timezone, race goal, bodyweight |
-| `GET /internal/users/{id}/stats`, `/activities` | The app's nightly job, with `X-Service-Key` |
+| `GET /internal/users/{id}/world`, `/stats`, `/activities` | The app's nightly job, with `X-Service-Key` |
 | `GET /internal/users/{id}/morning`, `POST .../sync/today` | The messages the app sends to phones, with the same key |
 
 ## Gym log
@@ -29,6 +31,9 @@ What the Doppelgänger app reads from this service, and the rules behind the two
   `muscles` puts them together; sets of an exercise the watch couldn't name are counted apart.
 
 ## The stats
+
+The app no longer shows these: its points and its rank both come from `GET /world`, because a fair
+comparison needs age and sex. The two routes stay for clients that still ask for them.
 
 The calibration lives in `stats/compute.py` as named constants. It knows nothing about age or sex.
 

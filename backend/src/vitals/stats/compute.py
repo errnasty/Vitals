@@ -113,6 +113,17 @@ def load_of(lift: Lift, exercise: catalogue.Exercise | None, bodyweight: float) 
     return lift.weight_kg * (2 if in_each_hand else 1)
 
 
+def weekly_volume(lifts: Sequence[Lift], bodyweight: float, day: date) -> float:
+    """Weight times repetitions a week, in bodyweights, over the four weeks up to `day`."""
+    volume = 0.0
+    for lift in lifts:
+        if not lift.reps or not day - timedelta(days=VOLUME_DAYS) < lift.day <= day:
+            continue
+        load = load_of(lift, catalogue.find(lift.category, lift.exercise), bodyweight)
+        volume += (load or 0) * lift.reps
+    return volume / (VOLUME_DAYS / 7) / bodyweight
+
+
 def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat:
     window = [
         lift for lift in lifts if day - timedelta(days=BEST_DAYS) < lift.day <= day and lift.reps
@@ -121,7 +132,6 @@ def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat
         return Stat(None, 0.0, "bodyweight" if window else "a first workout")
 
     bests: dict[str, Best] = {}
-    volume = 0.0
     weeks: set[int] = set()
     for lift in window:
         exercise = catalogue.find(lift.category, lift.exercise)
@@ -129,8 +139,6 @@ def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat
         if load is None or not lift.reps:
             continue
         weeks.add((day - lift.day).days // 7)
-        if lift.day > day - timedelta(days=VOLUME_DAYS):
-            volume += load * lift.reps
         if exercise is None or exercise.pattern is None or lift.reps > MAX_REPS:
             continue
         maximum = one_rep_max(load, lift.reps)
@@ -149,7 +157,7 @@ def strength(lifts: Sequence[Lift], bodyweight: float | None, day: date) -> Stat
     if not bests:
         return Stat(None, 0.0, "a first workout" if not weeks else "a main lift")
     lifted = sum(best.points for best in bests.values()) / len(bests)
-    worked = interpolate(volume / (VOLUME_DAYS / 7) / bodyweight, VOLUME_CURVE)
+    worked = interpolate(weekly_volume(window, bodyweight, day), VOLUME_CURVE)
     by_weeks = min(1.0, len(weeks) / WEEKS_NEEDED)
     by_lifts = min(1.0, len(bests) / PATTERNS_NEEDED)
     coverage = min(by_weeks, by_lifts)

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from tests.test_body_api import (  # noqa: F401  (client and user are fixtures)
     ME,
     OTHER,
+    SERVICE_KEY,
     TODAY,
     USER_ID,
     ClientFactory,
@@ -17,8 +18,17 @@ from tests.test_body_api import (  # noqa: F401  (client and user are fixtures)
     client,
     user,
 )
+from vitals.analytics import canonical as gold
 from vitals.api.routers.world import active_minutes, best_lifts, best_others, most_pull_ups
-from vitals.db.models import AppUser, GymSet, GymWorkout, MetricDaily, PersonalRecord, UserGoal
+from vitals.db.models import (
+    AppUser,
+    DerivedDaily,
+    GymSet,
+    GymWorkout,
+    MetricDaily,
+    PersonalRecord,
+    UserGoal,
+)
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import Point
 from vitals.stats.compute import Lift
@@ -119,6 +129,8 @@ async def test_what_the_world_is_told(
             "pull_ups": None,
             "lifts_as_of": None,
             "gym_days": None,
+            "weekly_volume": None,
+            "training_load": None,
         }
 
         pg_session.add_all(
@@ -178,9 +190,52 @@ async def test_what_the_world_is_told(
         assert said["longest_run_m"] == 10_000
         assert [(x["key"], x["ratio"]) for x in said["lifts"]] == [("squat", 1.25)]
 
+        # One set of 100 kg in four weeks, by someone of 80 kg.
+        assert (said["weekly_volume"], said["training_load"]) == (0.3, None)
+
+        # An earlier day knows nothing of what came after it, and the weeks end today.
+        path = f"/world?date={TODAY - timedelta(days=5)}"
+        before = (await http.get(path, headers=ME)).json()
+        assert before["today"] == (TODAY - timedelta(days=5)).isoformat()
+        assert (before["lifts"], before["gym_days"], before["longest_run_m"]) == ([], None, None)
+        later = await http.get(f"/world?date={TODAY + timedelta(days=3)}", headers=ME)
+        assert later.status_code == 422
+        weeks = (await http.get("/world/weeks", headers=ME)).json()["weeks"]
+        assert [w["today"] for w in weeks] == [
+            (TODAY - timedelta(weeks=ago)).isoformat() for ago in range(11, -1, -1)
+        ]
+        assert weeks[-1] == said
+
         # Someone else's figures are their own.
         assert (await http.get("/world", headers=OTHER)).json() == empty
         assert (await http.get("/world")).status_code == 401
+
+
+async def test_training_load_is_this_weeks(
+    client: ClientFactory,  # noqa: F811
+    user: AppUser,  # noqa: F811
+    pg_session: AsyncSession,
+) -> None:
+    pg_session.add(
+        DerivedDaily(
+            user_id=USER_ID,
+            metric=gold.CTL,
+            calendar_date=TODAY - timedelta(days=5),
+            value=41.26,
+            unit="load",
+            coverage=1,
+            inputs=42,
+        )
+    )
+    await pg_session.commit()
+    async with client(VITALS_SERVICE_KEY=SERVICE_KEY) as http:
+        assert (await http.get("/world", headers=ME)).json()["training_load"] == 41.3
+        ahead = (await http.get(f"/world?date={TODAY - timedelta(days=6)}", headers=ME)).json()
+        assert ahead["training_load"] is None
+        # The nightly job asks for the same, with its own key and nobody signed in.
+        path, key = f"/internal/users/{USER_ID}/world", {"X-Service-Key": SERVICE_KEY}
+        assert (await http.get(path, headers=key)).json()["training_load"] == 41.3
+        assert (await http.get(path, headers=ME)).status_code == 401
 
 
 async def test_a_long_break_keeps_the_last_lifts(

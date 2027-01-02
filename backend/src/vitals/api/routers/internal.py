@@ -32,6 +32,7 @@ from vitals.api.routers.garmin import StatusResponse, connection_status
 from vitals.api.routers.gym import TodaySync, sync_today
 from vitals.api.routers.planning import PlanningResponse, planning
 from vitals.api.routers.training import PlannedView, training_plan
+from vitals.api.routers.world import WorldResponse, world_on
 from vitals.auth.policy import MIN_SERVICE_KEY, is_service_key
 from vitals.db.models import AppUser, VitalsScore
 
@@ -64,6 +65,12 @@ AccountDep = Annotated[AppUser, Depends(_account)]
 @router.get("/stats", response_model=StatsResponse)
 async def stats(user: AccountDep, session: SessionDep) -> StatsResponse:
     return await stats_for(session, user)
+
+
+@router.get("/world", response_model=WorldResponse)
+async def world(user: AccountDep, session: SessionDep) -> WorldResponse:
+    """What the app works Strength and Stamina out from, for the number it keeps each night."""
+    return await world_on(session, user, clock.today(user.timezone))
 
 
 @router.get("/garmin/status", response_model=StatusResponse)

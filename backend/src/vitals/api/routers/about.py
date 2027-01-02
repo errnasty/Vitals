@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -23,7 +22,6 @@ from vitals import clock
 from vitals.api import format as fmt
 from vitals.api.deps import CurrentUserDep, SessionDep
 from vitals.api.routers.body import (
-    PartView,
     activity_view,
     fmt_clock,
     stamina_parts,
@@ -42,7 +40,7 @@ from vitals.gym import catalogue
 from vitals.normalize import canonical as silver
 from vitals.normalize.resolver import daily_series
 from vitals.sources.files.sports import on_foot
-from vitals.stats.compute import Stat, one_rep_max
+from vitals.stats.compute import one_rep_max
 from vitals.stats.load import RACES, Inputs, load
 
 router = APIRouter(tags=["about"])
@@ -89,7 +87,7 @@ async def about(user: CurrentUserDep, session: SessionDep) -> AboutResponse:
     sections = [
         Section(title=title, lines=lines)
         for title, lines in (
-            ("Strength and Stamina, each out of 100", await _stats(session, user, today)),
+            ("What Strength and Stamina are made of", await _stats(session, user, today)),
             ("Sleep, heart and weight", await _readings(session, user.id, today)),
             ("Activities, by month", _months(activities, user, today)),
             ("Activities, all time", _all_time(activities, user)),
@@ -115,7 +113,7 @@ async def for_the_plan(session: AsyncSession, user: AppUser, today: date) -> lis
     )
     readings = await _readings(session, user.id, today)
     sections = {
-        "Strength and Stamina, each out of 100": await _stats(session, user, today),
+        "What Strength and Stamina are made of": await _stats(session, user, today),
         "Sleep, heart and weight": [line for line in readings if " averages: " not in line],
         "Latest activities": _latest(recent, user),
         "Gym: latest sessions": await _sessions(session, user.id),
@@ -124,12 +122,10 @@ async def for_the_plan(session: AsyncSession, user: AppUser, today: date) -> lis
 
 
 async def _stats(session: AsyncSession, user: AppUser, today: date) -> list[str]:
-    then = today - timedelta(days=90)
-    inputs = await load(session, user_id=user.id, start=then, end=today)
-    lines = _stat("Strength", inputs.strength(today), inputs.strength(then))
-    lines += _parts(strength_parts(inputs, today))
-    lines += _stat("Stamina", inputs.stamina(today), inputs.stamina(then))
-    lines += _parts(stamina_parts(inputs, today))
+    """The figures only: the app adds the numbers, which depend on age and sex."""
+    inputs = await load(session, user_id=user.id, start=today, end=today)
+    parts = [*strength_parts(inputs, today), *stamina_parts(inputs, today)]
+    lines = [f"- {p.label}: {p.display} ({p.detail})" for p in parts]
     score = await session.scalar(
         select(VitalsScore)
         .where(
@@ -144,19 +140,6 @@ async def _stats(session: AsyncSession, user: AppUser, today: date) -> list[str]
         lines.append(f"Readiness: {round(score.score)} out of 100 on {score.calendar_date}")
     lines += _goal(inputs, today)
     return lines
-
-
-def _stat(name: str, now: Stat, before: Stat) -> list[str]:
-    if now.value is None or not now.trusted:
-        return [f"{name}: not enough data for a score yet (so far: {now.progress})"]
-    said = f"{name}: {round(now.value)} out of 100"
-    if before.trusted and before.value is not None:
-        said += f"; 90 days ago {round(before.value)}"
-    return [said]
-
-
-def _parts(parts: Iterable[PartView]) -> list[str]:
-    return [f"- {p.label}: {p.display} ({p.detail}), worth {p.points} of 100" for p in parts]
 
 
 def _goal(inputs: Inputs, today: date) -> list[str]:
